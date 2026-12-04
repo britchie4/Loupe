@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import Observation
 import UserNotifications
 
@@ -44,6 +44,25 @@ public final class NotificationPermission {
     public func request() async {
         _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
         await refresh()
+    }
+
+    /// Open Loupe's page in System Settings > Notifications, where the person can turn
+    /// notifications back on after saying no (macOS never asks a second time)
+    public func openSystemSettings() {
+        if let url = Self.settingsURL(bundleIdentifier: Bundle.main.bundleIdentifier),
+           NSWorkspace.shared.open(url) {
+            return
+        }
+        if let url = Self.settingsURL(bundleIdentifier: nil) {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    /// System Settings' Notifications page, opened at one app's settings when given its bundle identifier
+    nonisolated static func settingsURL(bundleIdentifier: String?) -> URL? {
+        var text = "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        if let bundleIdentifier, !bundleIdentifier.isEmpty { text += "?id=\(bundleIdentifier)" }
+        return URL(string: text)
     }
 
     nonisolated static func state(for status: UNAuthorizationStatus) -> State {

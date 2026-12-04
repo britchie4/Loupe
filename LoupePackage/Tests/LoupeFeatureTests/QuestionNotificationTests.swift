@@ -88,3 +88,13 @@ struct NotificationPermissionTests {
         #expect(NotificationPermission.state(for: .provisional) == .allowed)
     }
 }
+
+/// Open Settings takes the person to Loupe's own notification settings
+struct NotificationSettingsLinkTests {
+    @Test func linkOpensLoupesNotificationSettings() {
+        #expect(NotificationPermission.settingsURL(bundleIdentifier: "com.smughead.Loupe")?.absoluteString
+            == "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=com.smughead.Loupe")
+        #expect(NotificationPermission.settingsURL(bundleIdentifier: nil)?.absoluteString
+            == "x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+    }
+}

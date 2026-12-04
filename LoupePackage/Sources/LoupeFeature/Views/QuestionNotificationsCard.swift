@@ -19,14 +19,25 @@ struct QuestionNotificationsCard: View {
                     .font(.callout.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
                 QuestionNotificationsStatus(permission: permission)
+                if permission.state == .blocked {
+                    // Under the text rather than beside it, so the title keeps the full width
+                    Button(PracticeCopy.notifyOpenSettings) {
+                        permission.openSystemSettings()
+                    }
+                    .controlSize(.small)
+                    .padding(.top, 4)
+                }
             }
 
             Spacer(minLength: 8)
 
-            if permission.state == .notAsked {
+            switch permission.state {
+            case .notAsked:
                 Button(PracticeCopy.notifyAllow) {
                     Task { await permission.request() }
                 }
+            case .blocked, .allowed, .unknown:
+                EmptyView()
             }
         }
         .padding(.horizontal, 16)
@@ -62,9 +73,16 @@ struct QuestionNotificationsSettingsLine: View {
                     .controlSize(.small)
                 }
             case .blocked:
-                Text(PracticeCopy.notifyBlocked)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    Text(PracticeCopy.notifyBlocked)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 4)
+                    Button(PracticeCopy.notifyOpenSettings) {
+                        permission.openSystemSettings()
+                    }
+                    .controlSize(.small)
+                }
             case .allowed, .unknown:
                 EmptyView()
             }
