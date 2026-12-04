@@ -405,15 +405,41 @@ public final class AppCoordinator {
 
         if selectedApp != app { selectedApp = app }
         if !floatingToolbar.isVisible { floatingToolbar.show() }
-        if floatingToolbar.isExpanded, overlayController != nil {
-            NSRunningApplication(processIdentifier: app.id)?.activate(options: [])
-        } else {
-            // Expanding starts inspecting and brings the app forward
+        if !floatingToolbar.isExpanded || overlayController == nil {
+            // Expanding starts inspecting
             floatingToolbar.isExpanded = true
         }
-        // Give the overlay a moment to settle over the app's window before placing the note
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        // The note points at something in the app, so the app has to be in front first
+        Task { [weak self] in
+            await self?.bringToFront(app)
             self?.overlayController?.showNote(id: id)
+        }
+    }
+
+    /// Bring an app to the front and wait, briefly, until it's there.
+    ///
+    /// Since macOS 14, macOS can decline one app's request to activate another, for example
+    /// while Loupe is still becoming active after a notification click. Declined requests
+    /// left the note floating beside an app hidden behind other windows. So Loupe asks the
+    /// app itself to come forward through Accessibility (as clicking its Dock icon would),
+    /// also hands over activation when Loupe is active, and keeps asking until the app is
+    /// in front or about two seconds pass.
+    private func bringToFront(_ app: TargetApp) async {
+        guard let running = NSRunningApplication(processIdentifier: app.id) else { return }
+        for attempt in 0..<20 {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == app.id {
+                // Let the overlay settle over the app's window before placing the note
+                try? await Task.sleep(for: .milliseconds(250))
+                return
+            }
+            if attempt % 4 == 0 {
+                if NSApp.isActive {
+                    NSApp.yieldActivation(to: running)
+                    running.activate(from: .current, options: [])
+                }
+                inspector.bringAppToFront(pid: app.id)
+            }
+            try? await Task.sleep(for: .milliseconds(100))
         }
     }
 

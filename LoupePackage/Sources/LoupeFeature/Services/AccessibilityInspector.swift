@@ -574,6 +574,15 @@ public final class AccessibilityInspector {
         return matches
     }
 
+    // MARK: - Bringing an App Forward
+
+    /// Bring an app to the front, as clicking its Dock icon would. Used only when the person
+    /// opens a note (from its notification), so the element the note points at is visible.
+    /// It never clicks or types in the app.
+    public func bringAppToFront(pid: pid_t) {
+        AXUIElementSetAttributeValue(AXUIElementCreateApplication(pid), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+    }
+
     // MARK: - Window Tracking
 
     /// Get the frame of the target app's focused window

@@ -49,6 +49,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
             // Permission granted - start normal flow
             coordinator.startApp()
         }
+
+        #if DEBUG
+        // Development only: `-LoupeOpenNote <note id>` opens that note three seconds after launch
+        // the way clicking its notification does (Loupe becomes active, then opens the note),
+        // so that path can be checked without a notification
+        if let id = UserDefaults.standard.string(forKey: "LoupeOpenNote").flatMap(UUID.init(uuidString:)) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                NSApp.activate()
+                self?.coordinator.openNote(id: id)
+            }
+        }
+        #endif
     }
 
     // MARK: - Menu Bar Setup
