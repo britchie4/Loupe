@@ -71,7 +71,9 @@ final class QuestionNotifier: NSObject, UNUserNotificationCenterDelegate {
         let center = center
         Task {
             // The first time, macOS asks the person; after that it answers with their choice
-            guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return }
+            let allowed = (try? await center.requestAuthorization(options: [.alert, .sound])) == true
+            await NotificationPermission.shared.refresh()
+            guard allowed else { return }
             try? await center.add(request)
         }
     }
