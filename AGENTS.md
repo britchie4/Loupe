@@ -34,6 +34,14 @@ Choose verification for the affected behavior. Documentation-only changes do not
 - For visible or interaction changes, verify the running app with the relevant Accessibility permission state and on the affected display arrangement.
 - Report user impact, checks performed, permission or signing assumptions, and anything that still requires a real-device or packaged-app check.
 
+## macOS behavior that has caught us
+
+Found while shipping 2.2.0 (December 2026). Check these before changing notifications, activation, or views that can be empty.
+
+- **Notification permission is asked once, in words Loupe can't change.** macOS writes the prompt, and on current versions it appears as a notification. Clicking its body opens Loupe without granting permission, and after any "no" macOS never asks again; only System Settings can undo it. So Loupe explains in its own words before asking (the setup card and Settings, through `NotificationPermission`), and offers Open Settings, which opens `x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=<bundle id>`. To see what macOS decided, run `/usr/bin/log show --predicate 'subsystem == "com.apple.UserNotifications"'` and look for `Requested authorization [ didGrant: ...` (write `/usr/bin/log`: zsh's own `log` command hides it). Debug builds accept `-LoupeNotificationPreview notAsked|allowed|blocked` to show each state without touching System Settings.
+- **A SwiftUI view that shows nothing never starts its work.** When a view's body comes out empty (for example a `switch` whose case is `EmptyView()`), its `.task` and `.onReceive` never run. Settings' Allow line stayed hidden this way, because its check with macOS never ran. Attach refresh work to something that's always on screen.
+- **macOS can quietly refuse to bring another app forward.** Since macOS 14, `NSRunningApplication.activate` from Loupe can be declined without an error, for example right after a notification click while Loupe is still becoming active. The note then floated beside an app hidden behind other windows. Use `AccessibilityInspector.bringAppToFront(pid:)` (it sets the app's frontmost attribute, as clicking its Dock icon would), keep asking until `NSWorkspace.shared.frontmostApplication` is that app, and only then place UI on it. To verify, check the window stacking order: Loupe's note window takes the keyboard afterwards, so the frontmost app reads as Loupe either way. Debug builds accept `-LoupeOpenNote <note id>` to open a note the way a notification click does.
+
 ## Architecture
 
 Workspace + Swift package: `Loupe.xcodeproj` is a minimal app shell (`Loupe/LoupeApp.swift` is the entry point) that imports the `LoupeFeature` package, where all feature code lives.
