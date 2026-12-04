@@ -590,7 +590,8 @@ public enum PracticeCopy {
     public static let notifyAsk = "macOS asks next, in a notification. Choose Allow there."
     public static let notifyAllow = "Allow"
     public static let notifyOn = "Notifications are on."
-    public static let notifyBlocked = "Notifications are off for Loupe. Turn them on in System Settings, under Notifications."
+    public static let notifyBlocked = "Notifications are off for Loupe in System Settings."
+    public static let notifyOpenSettings = "Open Settings"
 
     /// How an agent is named in sentences. Agents that don't introduce themselves are "your agent".
     public static func displayName(forAgent name: String) -> String {
@@ -614,7 +615,7 @@ public enum PracticeCopy {
             copyTitle, copyBody, agentLinkTitle, agentLinkBody,
             connectTitle, connectBody, connectStepOne, connectStepOneDetail, connectStepTwo,
             connectStepThree, connectWaiting, connectOff, practiceWithoutAgent, connectFootnote,
-            notifyTitle, notifyAsk, notifyAllow, notifyOn, notifyBlocked,
+            notifyTitle, notifyAsk, notifyAllow, notifyOn, notifyBlocked, notifyOpenSettings,
             connected(["Claude Code"]), practiceWith("Claude Code"), agentLinkConnectedBody(agent: "Claude Code"),
         ]
         strings += (1...PracticeModel.stepCount).map(stepLabel)
