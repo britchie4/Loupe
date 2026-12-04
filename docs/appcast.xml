@@ -6,6 +6,29 @@
         <description>Updates for Loupe</description>
         <language>en</language>
         <item>
+            <title>Loupe 2.2.0</title>
+            <pubDate>Fri, 04 Dec 2026 14:21:38 +0000</pubDate>
+            <sparkle:version>10</sparkle:version>
+            <sparkle:shortVersionString>2.2.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <p>Loupe 2.2 keeps each badge on the element you pointed at, even after your agent moves it, and tells you when your agent has a question.</p>
+                <h3>New</h3>
+                <ul>
+                    <li><b>A notification when your agent asks a question.</b> When your agent asks something on a note, Loupe shows a Mac notification. Click it to open the note right on the element. Turn notifications on with the Allow button in setup or Settings, or when your first question arrives. You can turn them off under Agent Link in Settings.</li>
+                </ul>
+                <h3>Changed</h3>
+                <ul>
+                    <li><b>Badges follow their element.</b> When your agent moves a button or label, its badge moves with it. If Loupe can't find the element anymore, for example because it was removed or renamed, the badge fades where it was last seen and the note says so. Both go back to normal when the element shows up again.</li>
+                    <li>Your agent now sees where each element is on screen, and checks its change at the element's new spot.</li>
+                </ul>
+            ]]></description>
+            <enclosure url="https://github.com/britchie4/Loupe/releases/download/v2.2.0/Loupe-v2.2.0.dmg"
+                       type="application/octet-stream"
+                       sparkle:edSignature="CZC7KbvWusX4C+7f3q9xTn7aEiPAAfc1lgQBpvldW0jG2mLiXnAKQMeIvWMfnO8/7Cnt2et1ddmPwxI3h2ymAQ=="
+                       length="4532195" />
+        </item>
+        <item>
             <title>Loupe 2.1.0</title>
             <pubDate>Wed, 25 Nov 2026 04:19:50 +0000</pubDate>
             <sparkle:version>9</sparkle:version>
