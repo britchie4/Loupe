@@ -75,8 +75,12 @@ section h2{margin-bottom:24px}
 .btn:hover{filter:brightness(1.06)}
 .btn.small{font-size:14px;padding:9px 14px;border-radius:10px}
 .btn.ghost{background:transparent;color:var(--ink);box-shadow:inset 0 0 0 1px var(--line)}
-.star svg{color:var(--coral-text)}
-.star .count{font-variant-numeric:tabular-nums;border-left:1px solid var(--line);padding-left:10px;margin-left:2px}
+.gh{display:inline-flex;align-items:center;gap:7px;text-decoration:none;color:var(--ink);font:600 14px/1 var(--body);padding:8px 11px;border-radius:10px;box-shadow:inset 0 0 0 1px var(--line)}
+.gh:hover{box-shadow:inset 0 0 0 1px var(--muted)}
+.gh svg{display:block}
+.gh .count{font-variant-numeric:tabular-nums}
+.ph{display:inline-flex;border-radius:10px}
+.ph img{display:block;width:250px;height:54px}
 .btn.ghost:hover{box-shadow:inset 0 0 0 1px var(--muted);filter:none}
 @media (max-width:640px){.nav a.link{display:none}}
 
@@ -342,6 +346,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:20px}
   <a class="brand" href="#top"><img src="icon.svg" alt="">Loupe</a>
   <a class="link" href="#how">How it works</a>
   <a class="link" href="#agents">Agent Link</a>
+  <a class="gh" href="https://github.com/britchie4/Loupe" target="_blank" rel="noopener" aria-label="Loupe on GitHub"><svg viewBox="0 0 16 16" width="18" height="18" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg><span class="count" id="stars" hidden></span></a>
   <a class="btn small" href="#download">Download</a>
 </header>
 
@@ -352,7 +357,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:20px}
     <p class="lede">Loupe is a free Mac app I built for working with coding agents. You point at a button, label or menu in a running Mac app, write what you want changed, and your agent gets a note that says exactly which one you meant.</p>
     <div class="cta">
       <a class="btn" href="https://github.com/britchie4/Loupe/releases/latest">Download for Mac</a>
-      <a class="btn ghost star" href="https://github.com/britchie4/Loupe" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.75.75 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>Star on GitHub<span class="count" id="stars" hidden></span></a>
+      <a class="ph" href="https://www.producthunt.com/products/loupe-7/reviews/new?utm_source=badge-product_review&amp;utm_medium=badge&amp;utm_source=badge-loupe-7" target="_blank" rel="noopener"><picture><source media="(prefers-color-scheme: dark)" srcset="https://api.producthunt.com/widgets/embed-image/v1/product_review.svg?product_id=1403788&amp;theme=dark"><img src="https://api.producthunt.com/widgets/embed-image/v1/product_review.svg?product_id=1403788&amp;theme=neutral" alt="Review Loupe on Product Hunt" width="250" height="54"></picture></a>
       <small>Free and open source. Works on macOS 14 and later.</small>
     </div>
   </div>
@@ -936,13 +941,14 @@ footer nav{display:flex;flex-wrap:wrap;gap:20px}
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', run); else run();
   })();
 
-  /* GitHub star count: live from GitHub, and the button stands on its own if it cannot load */
+  /* GitHub star count: live from GitHub, and the icon stands on its own if it cannot load */
   (function () {
     var el = $('#stars'), KEY = 'loupe-stars';
     function show(n) {
       if (typeof n !== 'number' || !isFinite(n)) return;
       el.textContent = n >= 1000 ? (n / 1000).toFixed(1).replace(/\.0$/, '') + 'k' : String(n);
       el.setAttribute('aria-label', n + ' stars'); el.hidden = false;
+      el.parentNode.setAttribute('aria-label', 'Loupe on GitHub, ' + n + ' stars');
     }
     try { var c = sessionStorage.getItem(KEY); if (c !== null) { show(Number(c)); return; } } catch (e) {}
     if (!window.fetch) return;
