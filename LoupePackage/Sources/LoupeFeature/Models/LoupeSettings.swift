@@ -64,6 +64,7 @@ public final class LoupeSettings {
         static let outputFormat = "loupe.outputFormat"
         static let namingStyle = "loupe.namingStyle"
         static let agentLinkEnabled = "loupe.agentLinkEnabled"
+        static let notifyOnAgentQuestions = "loupe.notifyOnAgentQuestions"
     }
 
     /// Posted when Agent Link is turned on or off
@@ -93,6 +94,13 @@ public final class LoupeSettings {
         }
     }
 
+    /// Whether a Mac notification appears when an agent asks a question on a note (on by default)
+    public var notifyOnAgentQuestions: Bool {
+        didSet {
+            UserDefaults.standard.set(notifyOnAgentQuestions, forKey: Keys.notifyOnAgentQuestions)
+        }
+    }
+
     // MARK: - Initialization
 
     public init() {
@@ -112,6 +120,7 @@ public final class LoupeSettings {
         }
 
         self.agentLinkEnabled = UserDefaults.standard.bool(forKey: Keys.agentLinkEnabled)
+        self.notifyOnAgentQuestions = UserDefaults.standard.object(forKey: Keys.notifyOnAgentQuestions) as? Bool ?? true
     }
 
     // MARK: - Reset

@@ -16,8 +16,8 @@ Loupe lets a person point at any element in a running Mac app and leave a note a
 
 ## The loop
 
-1. **Read every open note first** with `list_notes`, before changing anything. Each note has a `number` (its badge), the `request` (what the person wants), the `element` (role, `location`, `searchPatterns`), and `replies` (the conversation so far).
-2. **Ask about unclear notes right away** with `reply_to_note`. Ask one specific question, ideally offering the two or three likely meanings. Asking first lets the person answer while you work on the rest. Don't guess on changes the person would have to undo.
+1. **Read every open note first** with `list_notes`, before changing anything. Each note has a `number` (its badge), the `request` (what the person wants), the `element` (role, `location`, `searchPatterns`, and `onScreenNow`, where Loupe last found it on screen), and `replies` (the conversation so far).
+2. **Ask about unclear notes right away** with `reply_to_note`. Ask one specific question, ideally offering the two or three likely meanings. Loupe shows the person a Mac notification for your question, so asking first lets them answer while you work on the rest. Don't guess on changes the person would have to undo.
 3. **Group the rest.** Notes on the same window, view, or file usually belong together. Mark each note in the group `seen` with `update_note` as you start, so the person knows it's picked up.
 4. **Find each element in code.** Start with `searchPatterns`. If they don't lead straight to it, read [finding the element](references/finding-the-element.md).
 5. **Make the group's changes, then rebuild and relaunch once**, the way the project normally does. Don't rebuild after every note.

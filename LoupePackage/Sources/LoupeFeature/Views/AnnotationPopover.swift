@@ -79,6 +79,8 @@ final class NoteWindowState: ObservableObject {
     /// The newest copy of the note on show, sent when it changes outside the window
     /// (an agent replied or marked it done), so the open window keeps up
     @Published var latestNote: Annotation?
+    /// Loupe can't find the note's element on screen right now
+    @Published var isElementMissing = false
     var onSizeChange: ((CGSize) -> Void)?
 }
 
@@ -133,6 +135,10 @@ struct AnnotationPopover: View {
             header
             if showDetails {
                 detailsView
+                    .transition(.opacity)
+            }
+            if note != nil, windowState.isElementMissing {
+                missingElementNotice
                     .transition(.opacity)
             }
             Divider().opacity(0.6)
@@ -225,6 +231,22 @@ struct AnnotationPopover: View {
         .foregroundStyle(.secondary)
         .padding(.horizontal, 14)
         .padding(.bottom, 10)
+    }
+
+    /// Shown while Loupe can't find the note's element, for example after an agent removed or
+    /// renamed it, or while the app shows a different screen. Goes away when it turns up again.
+    private var missingElementNotice: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "eye.slash")
+                .accessibilityHidden(true)
+            Text("Loupe can't find this element on screen right now. Its badge shows where it was last seen.")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 10)
+        .accessibilityElement(children: .combine)
     }
 
     // MARK: New note
@@ -611,6 +633,20 @@ final class AnnotationPopoverController {
             )
         }
         shownNoteID = note.id
+    }
+
+    /// The saved note whose window is open, if any
+    var openNoteID: UUID? { shownNoteID }
+
+    /// Tell the open note window whether Loupe can find its element
+    /// - Parameter missingIDs: Notes whose element can't be found right now
+    func elementsMissingDidChange(_ missingIDs: Set<UUID>) {
+        guard let id = shownNoteID, let windowState else { return }
+        let isMissing = missingIDs.contains(id)
+        guard windowState.isElementMissing != isMissing else { return }
+        withAnimation(.smooth(duration: AnnotationPopover.resizeAnimationDuration)) {
+            windowState.isElementMissing = isMissing
+        }
     }
 
     /// Bring the open note window up to date after notes changed outside it, for example

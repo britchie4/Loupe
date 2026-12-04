@@ -44,6 +44,8 @@ public final class OverlayWindowController: NSWindowController {
     private let inspector: AccessibilityInspector
     private let targetApp: TargetApp
     private let settings: LoupeSettings
+    /// Finds where notes' elements are now, so badges follow elements that moved
+    private let noteLocator: NoteLocator?
     private var displayLink: CVDisplayLink?
     private let overlayState = OverlayState()
 
@@ -100,6 +102,19 @@ public final class OverlayWindowController: NSWindowController {
         }
     }
 
+    /// Called when a note's window opens, with the note's id
+    public var onNoteOpened: ((UUID) -> Void)?
+
+    /// The note whose window is open, if any
+    public var openNoteID: UUID? { popoverController.openNoteID }
+
+    /// Open a note's window from outside the overlay, for example from a notification.
+    /// Does nothing while another note window is open.
+    public func showNote(id: UUID) {
+        updateWindowFrame()
+        openNote(id: id)
+    }
+
     /// Callback triggered when user presses Escape to collapse the toolbar
     /// This allows the coordinator to handle the collapse and cleanup properly
     public var onRequestCollapse: (() -> Void)?
@@ -114,11 +129,18 @@ public final class OverlayWindowController: NSWindowController {
     /// Container view that wraps NSHostingView (unflipped, for correct popover positioning)
     private var containerView: NSView?
 
-    public init(inspector: AccessibilityInspector, targetApp: TargetApp, annotationStore: AnnotationStore, settings: LoupeSettings) {
+    public init(
+        inspector: AccessibilityInspector,
+        targetApp: TargetApp,
+        annotationStore: AnnotationStore,
+        settings: LoupeSettings,
+        noteLocator: NoteLocator? = nil
+    ) {
         self.inspector = inspector
         self.targetApp = targetApp
         self.annotationStore = annotationStore
         self.settings = settings
+        self.noteLocator = noteLocator
 
         // Create a transparent, borderless window (using custom subclass for click support)
         let window = OverlayWindow(
@@ -449,7 +471,9 @@ public final class OverlayWindowController: NSWindowController {
     private func updateAnnotationBadges() {
         let currentWindowFrame = inspector.getTargetWindowFrame()
         let placed: [(annotation: Annotation, elementFrame: CGRect, corner: CGPoint)] = annotationStore.annotations.compactMap { annotation in
-            let elementFrame = annotation.elementFrame(currentWindowFrame: currentWindowFrame)
+            // Where the element is now (it may have moved since the note was made), else where it was
+            let elementFrame = noteLocator?.frame(for: annotation, currentWindowFrame: currentWindowFrame)
+                ?? annotation.elementFrame(currentWindowFrame: currentWindowFrame)
             guard let localFrame = convertAXFrameToLocal(elementFrame) else { return nil }
 
             // Each badge starts at the top-right corner of its element
@@ -468,9 +492,12 @@ public final class OverlayWindowController: NSWindowController {
                 elementName: annotation.displayLabel(style: settings.namingStyle),
                 status: annotation.status,
                 statusLabel: NoteAttention(note: annotation).label,
-                elementFrameAX: elementFrame
+                elementFrameAX: elementFrame,
+                isElementMissing: noteLocator?.isMissing(annotation.id) ?? false
             )
         }
+        // Keep an open note window's "can't find this element" line in step with its badge
+        popoverController.elementsMissingDidChange(Set(overlayState.annotationBadges.filter(\.isElementMissing).map(\.id)))
     }
 
     /// Give every badge its own spot when several notes share an element. Badges arrive oldest
@@ -703,6 +730,8 @@ public final class OverlayWindowController: NSWindowController {
                 self?.isPopoverActive = false
             }
         )
+        popoverController.elementsMissingDidChange(badge.isElementMissing ? [id] : [])
+        onNoteOpened?(id)
     }
 
     /// Pick which side of an element the popover opens on, so it stays on screen
@@ -895,6 +924,12 @@ struct OverlayView: View {
     }
 
     private func drawBadge(context: GraphicsContext, badge: AnnotationBadge, isHovered: Bool) {
+        // A badge whose element can't be found is faded until the element turns up again
+        var context = context
+        if badge.isElementMissing {
+            context.opacity = isHovered ? 0.8 : 0.5
+        }
+
         let badgeRect = CGRect(
             x: badge.position.x - badgeSize / 2,
             y: badge.position.y - badgeSize / 2,
@@ -1006,6 +1041,13 @@ private struct BadgeTooltipView: View {
                 Text(badge.text)
                     .foregroundStyle(.primary)
                     .italic()
+            }
+
+            if badge.isElementMissing {
+                Label("Can't find this element on screen right now", systemImage: "eye.slash")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 2)
             }
 
             // Status and open hint
@@ -1132,8 +1174,10 @@ struct AnnotationBadge {
     let status: NoteStatus
     /// What the note needs, worded like the note window's label ("Question for you", "Done")
     let statusLabel: String
-    /// The element's frame in AX coordinates, adjusted for window movement
+    /// The element's frame in AX coordinates: where it is now, adjusted for window movement
     let elementFrameAX: CGRect
+    /// Loupe can't find the element anymore, so the badge marks where it was last seen
+    var isElementMissing = false
 
     /// The hit test rect for this badge (used for hover detection)
     var hitTestRect: CGRect {
