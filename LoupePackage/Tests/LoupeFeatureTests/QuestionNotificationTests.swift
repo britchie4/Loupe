@@ -2,6 +2,7 @@ import Testing
 import Foundation
 import Combine
 import ApplicationServices
+import UserNotifications
 @testable import LoupeFeature
 
 /// Telling the person when an agent asks a question
@@ -75,5 +76,15 @@ struct QuestionNotificationTests {
         store.addReply(id: note.id, text: "Which blue?", author: .agent)
         let answered = try #require(store.addUserReply(id: note.id, text: "System blue"))
         #expect(QuestionNotifier.content(for: answered) == nil)
+    }
+}
+
+/// Loupe's own ask for notification permission follows what macOS says
+struct NotificationPermissionTests {
+    @Test func macOSAnswersMapToWhatLoupeShows() {
+        #expect(NotificationPermission.state(for: .notDetermined) == .notAsked)
+        #expect(NotificationPermission.state(for: .denied) == .blocked)
+        #expect(NotificationPermission.state(for: .authorized) == .allowed)
+        #expect(NotificationPermission.state(for: .provisional) == .allowed)
     }
 }

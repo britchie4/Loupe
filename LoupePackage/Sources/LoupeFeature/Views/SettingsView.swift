@@ -1,5 +1,4 @@
 import SwiftUI
-import UserNotifications
 
 /// Settings popover for configuring output format and naming style
 public struct SettingsView: View {
@@ -74,8 +73,6 @@ private struct AgentLinkSettingsSection: View {
     private let server = AgentLinkServer.shared
     @State private var copiedCommand: String?
     @AppStorage("loupe.agentSetupTarget") private var setupTarget: AgentSetupTarget = .claudeCode
-    /// The person turned Loupe's notifications off in System Settings
-    @State private var notificationsBlocked = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -102,12 +99,10 @@ private struct AgentLinkSettingsSection: View {
                 }
                 .toggleStyle(VisibleSwitchStyle())
                 .padding(.top, 2)
+                .keepingNotificationPermissionCurrent()
 
-                if settings.notifyOnAgentQuestions, notificationsBlocked {
-                    Text("Notifications are off for Loupe. Turn them on in System Settings, under Notifications.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                if settings.notifyOnAgentQuestions {
+                    QuestionNotificationsSettingsLine()
                 }
 
                 Text("Set up once in your agent:")
@@ -144,10 +139,6 @@ private struct AgentLinkSettingsSection: View {
 
                 copyButton("Copy skill install command", command: AgentLinkServer.skillInstallCommand)
             }
-        }
-        .task {
-            let status = await UNUserNotificationCenter.current().notificationSettings().authorizationStatus
-            notificationsBlocked = status == .denied
         }
     }
 

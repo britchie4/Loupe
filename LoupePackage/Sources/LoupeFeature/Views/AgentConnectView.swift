@@ -42,6 +42,12 @@ struct AgentConnectView: View {
             steps
                 .padding(.top, 18)
 
+            if settings.agentLinkEnabled {
+                QuestionNotificationsCard()
+                    .padding(.top, 12)
+                    .transition(.opacity)
+            }
+
             Spacer(minLength: 12)
 
             VStack(spacing: 10) {
