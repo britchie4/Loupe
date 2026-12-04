@@ -15,7 +15,8 @@ enum AgentLinkTools {
             inspector: coordinator.inspector,
             selectedApp: { [weak coordinator] in coordinator?.selectedApp },
             isInspecting: { [weak coordinator] in coordinator?.isInspecting ?? false },
-            practice: coordinator.practiceSession
+            practice: coordinator.practiceSession,
+            locator: coordinator.noteLocator
         ))
     }
 
@@ -41,19 +42,28 @@ enum AgentLinkTools {
         let isInspecting: () -> Bool
         /// Setup's hands-on practice. Its note is kept apart from the store (see AgentLinkTools+Practice).
         let practice: PracticeSession?
+        /// Where notes' elements are now, when Loupe has looked
+        let locator: NoteLocator?
 
         init(
             store: AnnotationStore,
             inspector: AccessibilityInspector,
             selectedApp: @escaping () -> TargetApp?,
             isInspecting: @escaping () -> Bool,
-            practice: PracticeSession? = nil
+            practice: PracticeSession? = nil,
+            locator: NoteLocator? = nil
         ) {
             self.store = store
             self.inspector = inspector
             self.selectedApp = selectedApp
             self.isInspecting = isInspecting
             self.practice = practice
+            self.locator = locator
+        }
+
+        /// A note as agents see it, with where its element is now when Loupe has looked
+        func json(_ note: Annotation) -> JSONValue {
+            AgentLinkTools.noteJSON(note, location: locator?.locations[note.id])
         }
 
         /// The selected app's key, or the one the agent asked for
@@ -169,7 +179,7 @@ enum AgentLinkTools {
             }
             return AgentLinkToolResult([
                 "app": .string(key),
-                "notes": .array(practiceNotes + notes.map(noteJSON)),
+                "notes": .array(practiceNotes + notes.map(context.json)),
                 "notice": .string(screenTextNotice),
             ])
         }
@@ -188,7 +198,7 @@ enum AgentLinkTools {
                 return AgentLinkToolResult(["note": practiceNoteJSON(practice)])
             }
             guard let note = context.note(args) else { return .failure("No note matches. Use list_notes to see note ids.") }
-            var json = noteJSON(note)
+            var json = context.json(note)
             if case .object(var object) = json, let attributes = note.allAttributes, !attributes.isEmpty {
                 object["screenText"] = .object((object["screenText"]?.objectValue ?? [:]).merging(
                     ["allAttributes": .object(attributes.mapValues { .string($0) })]
@@ -226,7 +236,7 @@ enum AgentLinkTools {
             guard let updated = store.setStatus(id: note.id, to: status, message: args["message"]?.stringValue) else {
                 return .failure("That note was just deleted.")
             }
-            return AgentLinkToolResult(["note": noteJSON(updated)])
+            return AgentLinkToolResult(["note": context.json(updated)])
         }
     }
 
@@ -252,7 +262,7 @@ enum AgentLinkTools {
             guard let updated = store.addReply(id: note.id, text: text, author: .agent) else {
                 return .failure("That note was just deleted.")
             }
-            return AgentLinkToolResult(["note": noteJSON(updated)])
+            return AgentLinkToolResult(["note": context.json(updated)])
         }
     }
 
@@ -265,7 +275,7 @@ enum AgentLinkTools {
         return AgentLinkTool(
             name: "inspect_element",
             title: "Inspect an element",
-            description: "Read the element that is on screen right now at a note's location (pass id or number) or at a screen point (pass x and y), in the app selected in Loupe. Useful for checking your change after the app is rebuilt and relaunched. Read-only.",
+            description: "Read the element that is on screen right now for a note (pass id or number) or at a screen point (pass x and y), in the app selected in Loupe. For a note, Loupe first finds the element where it is now, even if it moved since the note was made. Useful for checking your change after the app is rebuilt and relaunched. Read-only.",
             inputSchema: ["type": "object", "properties": .object(properties)],
             readOnly: true
         ) { args in
@@ -281,7 +291,17 @@ enum AgentLinkTools {
                 guard note.appKey == context.store?.currentAppKey else {
                     return .failure("That note belongs to \(note.appName). Ask the user to select that app in Loupe first.")
                 }
-                let frame = note.elementFrame(currentWindowFrame: inspector.getTargetWindowFrame())
+                // Where the element is now, which may differ from where it was when the note was made
+                let windowFrame = inspector.getTargetWindowFrame()
+                let frame: CGRect
+                if let app = context.selectedApp(), let location = context.locator?.locateNow(note, in: app) {
+                    if location.isMissing {
+                        return .failure("Loupe can't find this note's element in \(note.appName) right now. It may have been removed or renamed, or the app may be showing a different screen. It was last seen at x \(Int(location.frame.midX)), y \(Int(location.frame.midY)); pass x and y to look there.")
+                    }
+                    frame = location.frame(currentWindowFrame: windowFrame)
+                } else {
+                    frame = note.elementFrame(currentWindowFrame: windowFrame)
+                }
                 point = CGPoint(x: frame.midX, y: frame.midY)
                 noteInfo = ["id": .string(note.id.uuidString), "number": .int(note.badgeNumber)]
             } else if let x = args["x"]?.doubleValue, let y = args["y"]?.doubleValue {
@@ -335,8 +355,18 @@ enum AgentLinkTools {
 
     // MARK: - JSON Shapes
 
-    static func noteJSON(_ note: Annotation) -> JSONValue {
-        [
+    /// A note as agents see it
+    /// - Parameter location: Where the note's element is now, if Loupe has looked
+    static func noteJSON(_ note: Annotation, location: NoteElementLocation? = nil) -> JSONValue {
+        let onScreenNow: JSONValue
+        if let location {
+            onScreenNow = location.isMissing
+                ? ["found": false, "lastSeenFrame": frameJSON(location.frame)]
+                : ["found": true, "frame": frameJSON(location.frame)]
+        } else {
+            onScreenNow = .null
+        }
+        return [
             "id": .string(note.id.uuidString),
             "number": .int(note.badgeNumber),
             "status": .string(note.status.rawValue),
@@ -347,6 +377,7 @@ enum AgentLinkTools {
                 "subrole": optional(note.elementSubrole),
                 "identifier": optional(note.elementIdentifier),
                 "frameWhenNoted": frameJSON(note.elementFrame),
+                "onScreenNow": onScreenNow,
                 "location": .string(note.aiLocationString),
                 "searchPatterns": .array(note.searchPatterns.map { .string($0) }),
             ],

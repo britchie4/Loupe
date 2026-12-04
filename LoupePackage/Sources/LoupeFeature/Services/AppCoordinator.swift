@@ -63,7 +63,13 @@ public final class AppCoordinator {
     public private(set) var overlayController: OverlayWindowController?
 
     /// Persistent annotation store (survives across inspection sessions)
-    public let annotationStore = AnnotationStore()
+    public let annotationStore: AnnotationStore
+
+    /// Finds notes' elements again after the app's layout changes, so badges follow them
+    public let noteLocator: NoteLocator
+
+    /// Tells the person when an agent asks a question (made when the app starts)
+    @ObservationIgnored private var questionNotifier: QuestionNotifier?
 
     /// Checks for and installs new Loupe releases
     public let updater = SoftwareUpdater()
@@ -79,6 +85,9 @@ public final class AppCoordinator {
     // MARK: - Initialization
 
     public init() {
+        let store = AnnotationStore()
+        annotationStore = store
+        noteLocator = NoteLocator(store: store)
         setupCallbacks()
     }
 
@@ -124,11 +133,13 @@ public final class AppCoordinator {
         }
 
         // Create overlay
+        noteLocator.start(app: app)
         let controller = OverlayWindowController(
             inspector: inspector,
             targetApp: app,
             annotationStore: annotationStore,
-            settings: floatingToolbar.settings
+            settings: floatingToolbar.settings,
+            noteLocator: noteLocator
         )
 
         // Register the toolbar window as an exclusion zone so mouse events
@@ -140,6 +151,10 @@ public final class AppCoordinator {
         // Wire up Escape key to collapse the toolbar
         controller.onRequestCollapse = { [weak self] in
             self?.floatingToolbar.isExpanded = false
+        }
+
+        controller.onNoteOpened = { [weak self] id in
+            self?.questionNotifier?.clearNotifications(forNote: id)
         }
 
         controller.isInspectionActive = true
@@ -162,6 +177,7 @@ public final class AppCoordinator {
     }
 
     private func stopInspection() {
+        noteLocator.stop()
         overlayController?.isInspectionActive = false
         overlayController?.close()
         overlayController = nil
@@ -317,6 +333,7 @@ public final class AppCoordinator {
         restoreLastSelectedApp()
         observeRunningApps()
         configureAgentLink()
+        configureQuestionNotifications()
 
         // Show the floating toolbar with a fade-in
         if let toolbarWindow = floatingToolbar.window {
@@ -359,6 +376,44 @@ public final class AppCoordinator {
                 guard let self else { return }
                 self.agentLink.setEnabled(self.floatingToolbar.settings.agentLinkEnabled)
             }
+        }
+    }
+
+    // MARK: - Question Notifications
+
+    private func configureQuestionNotifications() {
+        guard questionNotifier == nil else { return }
+        let notifier = QuestionNotifier(store: annotationStore, settings: floatingToolbar.settings)
+        notifier.onOpenNote = { [weak self] id in self?.openNote(id: id) }
+        notifier.isNoteOpen = { [weak self] id in self?.overlayController?.openNoteID == id }
+        questionNotifier = notifier
+    }
+
+    /// Open a note's window at its element from outside the overlay, for example when the
+    /// person clicks a notification. Selects the note's app and starts inspecting if needed.
+    /// If the app isn't running, there's nothing to point at, so Loupe's toolbar comes forward.
+    public func openNote(id: UUID) {
+        guard let note = annotationStore.note(id: id) else { return }
+        inspector.refreshRunningApps()
+        guard let app = inspector.runningApps.first(where: {
+            AnnotationStore.appKey(bundleIdentifier: $0.bundleIdentifier, appName: $0.name) == note.appKey
+        }) else {
+            floatingToolbar.show()
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            return
+        }
+
+        if selectedApp != app { selectedApp = app }
+        if !floatingToolbar.isVisible { floatingToolbar.show() }
+        if floatingToolbar.isExpanded, overlayController != nil {
+            NSRunningApplication(processIdentifier: app.id)?.activate(options: [])
+        } else {
+            // Expanding starts inspecting and brings the app forward
+            floatingToolbar.isExpanded = true
+        }
+        // Give the overlay a moment to settle over the app's window before placing the note
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.overlayController?.showNote(id: id)
         }
     }
 

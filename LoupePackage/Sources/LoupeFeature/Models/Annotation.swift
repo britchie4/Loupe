@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import Combine
 
 // MARK: - Note Status
 
@@ -213,6 +214,10 @@ public final class AnnotationStore: ObservableObject {
     /// that the person hasn't answered yet. Drives the menu bar's coral dot.
     @Published public private(set) var questionsForYou = 0
 
+    /// Sends a note each time an agent's new message on it asks the person a question,
+    /// so Loupe can tell them without their having to watch the badges
+    public let agentAskedQuestion = PassthroughSubject<Annotation, Never>()
+
     /// Every app's notes, keyed by `appKey`
     private var notesByApp: [String: [Annotation]] = [:]
 
@@ -319,12 +324,15 @@ public final class AnnotationStore: ObservableObject {
     /// Change a note's status, optionally adding a reply that explains why
     @discardableResult
     public func setStatus(id: UUID, to status: NoteStatus, message: String? = nil, author: NoteReply.Author = .agent) -> Annotation? {
-        modify(id: id) { note in
+        let hasMessage = !(message ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let updated = modify(id: id) { note in
             note.status = status
-            if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let message, hasMessage {
                 note.replies.append(NoteReply(author: author, text: message))
             }
         }
+        if hasMessage, author == .agent { announceIfQuestion(updated) }
+        return updated
     }
 
     /// Add the user's own reply from the note window. Replying puts the note back to open
@@ -342,7 +350,15 @@ public final class AnnotationStore: ObservableObject {
     /// Add a reply to a note
     @discardableResult
     public func addReply(id: UUID, text: String, author: NoteReply.Author) -> Annotation? {
-        modify(id: id) { $0.replies.append(NoteReply(author: author, text: text)) }
+        let updated = modify(id: id) { $0.replies.append(NoteReply(author: author, text: text)) }
+        if author == .agent { announceIfQuestion(updated) }
+        return updated
+    }
+
+    /// Tell listeners when an agent's newest message leaves the note asking the person something
+    private func announceIfQuestion(_ note: Annotation?) {
+        guard let note, NoteAttention(note: note) == .questionForYou else { return }
+        agentAskedQuestion.send(note)
     }
 
     /// Find annotation near a given point (for click detection)
