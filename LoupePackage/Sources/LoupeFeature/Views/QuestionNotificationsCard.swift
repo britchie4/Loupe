@@ -41,7 +41,9 @@ struct QuestionNotificationsCard: View {
 }
 
 /// One line under Settings' notification switch: an Allow button while macOS hasn't asked,
-/// or how to turn notifications back on when they're off
+/// or how to turn notifications back on when they're off. The switch keeps the permission
+/// current (see `keepingNotificationPermissionCurrent`), since this line is often empty and
+/// SwiftUI never starts tasks on an empty view.
 struct QuestionNotificationsSettingsLine: View {
     private let permission = NotificationPermission.shared
 
@@ -52,6 +54,7 @@ struct QuestionNotificationsSettingsLine: View {
                 HStack(spacing: 8) {
                     Text(PracticeCopy.notifyAsk)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
                     Button(PracticeCopy.notifyAllow) {
                         Task { await permission.request() }
@@ -67,7 +70,6 @@ struct QuestionNotificationsSettingsLine: View {
             }
         }
         .font(.caption)
-        .keepingNotificationPermissionCurrent(permission)
     }
 }
 
@@ -102,10 +104,10 @@ private struct GreenCheckLabelStyle: LabelStyle {
     }
 }
 
-private extension View {
+extension View {
     /// Check with macOS when the view appears and whenever Loupe comes back to the front,
     /// since the person may have changed the setting in System Settings
-    func keepingNotificationPermissionCurrent(_ permission: NotificationPermission) -> some View {
+    func keepingNotificationPermissionCurrent(_ permission: NotificationPermission = .shared) -> some View {
         self
             .task { await permission.refresh() }
             .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

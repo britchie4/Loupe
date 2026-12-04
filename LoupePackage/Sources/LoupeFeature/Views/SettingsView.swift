@@ -99,6 +99,7 @@ private struct AgentLinkSettingsSection: View {
                 }
                 .toggleStyle(VisibleSwitchStyle())
                 .padding(.top, 2)
+                .keepingNotificationPermissionCurrent()
 
                 if settings.notifyOnAgentQuestions {
                     QuestionNotificationsSettingsLine()

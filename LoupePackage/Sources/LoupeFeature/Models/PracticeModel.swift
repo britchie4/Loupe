@@ -587,7 +587,7 @@ public enum PracticeCopy {
     // Asking for notification permission. macOS writes its own prompt and apps can't change
     // its words, so Loupe says why first.
     public static let notifyTitle = "Get notified when your agent has a question"
-    public static let notifyAsk = "macOS asks you to confirm."
+    public static let notifyAsk = "macOS asks next, in a notification. Choose Allow there."
     public static let notifyAllow = "Allow"
     public static let notifyOn = "Notifications are on."
     public static let notifyBlocked = "Notifications are off for Loupe. Turn them on in System Settings, under Notifications."
