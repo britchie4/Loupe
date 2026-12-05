@@ -570,9 +570,11 @@ public final class AccessibilityInspector {
 
             if depth > 0, let elementRole = getStringAttribute(element, kAXRoleAttribute as CFString),
                role == nil || elementRole == role {
-                let haystack = [
-                    kAXTitleAttribute, kAXIdentifierAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXValueAttribute,
-                ].compactMap { getStringAttribute(element, $0 as CFString)?.lowercased() }
+                // The identifier without action names like `menuAction:`, which every SwiftUI
+                // menu item reports and would match any search for "menu" or "action"
+                let haystack = ([developerIdentifier(of: element)] + [
+                    kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXValueAttribute,
+                ].map { getStringAttribute(element, $0 as CFString) }).compactMap { $0?.lowercased() }
                 if needle.isEmpty || haystack.contains(where: { $0.contains(needle) }),
                    let info = extractElementInfo(from: element) {
                     matches.append(info)

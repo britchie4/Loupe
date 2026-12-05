@@ -57,7 +57,8 @@ final class GlobalHotKey {
     /// Whether Loupe holds the shortcut right now
     var isRegistered: Bool { hotKey != nil }
 
-    private var hotKey: EventHotKeyRef?
+    /// Also read when the hot key goes away, which can happen off the main actor
+    private nonisolated(unsafe) var hotKey: EventHotKeyRef?
     private let id: UInt32
 
     init(_ key: Key) {
@@ -86,6 +87,11 @@ final class GlobalHotKey {
         }
         hotKey = ref
         Self.registry[id] = WeakHotKey(value: self)
+    }
+
+    /// A hot key nobody unregistered would keep its key from every app until Loupe quits
+    deinit {
+        if let hotKey { UnregisterEventHotKey(hotKey) }
     }
 
     /// Stop listening and give the shortcut back to other apps

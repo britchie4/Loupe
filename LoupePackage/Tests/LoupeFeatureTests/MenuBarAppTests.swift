@@ -14,8 +14,10 @@ struct MenuBarAppTests {
         // A developer's own build, wherever it was built
         #expect(MenuBarAppFilter.isCandidate(bundleIdentifier: "dev.example.WeatherBar", bundleURL: app("/Users/me/Library/Developer/Xcode/DerivedData/WeatherBar/Build/Products/Debug/WeatherBar.app")))
         #expect(!MenuBarAppFilter.isCandidate(bundleIdentifier: "com.apple.Passwords.MenuBarExtra", bundleURL: app("/System/Applications/Passwords.app/Contents/Library/LoginItems/PasswordsMenuBarExtra.app")))
-        // Helpers inside another app's bundle aren't apps anyone picks
+        // Helpers in another app's Frameworks folder aren't apps anyone picks
         #expect(!MenuBarAppFilter.isCandidate(bundleIdentifier: "com.example.chat.helper", bundleURL: app("/Applications/Chat.app/Contents/Frameworks/Chat Helper.app")))
+        // A menu bar app can run its icon from a login item inside its own bundle
+        #expect(MenuBarAppFilter.isCandidate(bundleIdentifier: "dev.example.WeatherBar.helper", bundleURL: app("/Applications/WeatherBar.app/Contents/Library/LoginItems/WeatherBar Helper.app")))
         #expect(!MenuBarAppFilter.isCandidate(bundleIdentifier: "dev.example.agent", bundleURL: app("/usr/local/bin/agent")))
         #expect(!MenuBarAppFilter.isCandidate(bundleIdentifier: nil, bundleURL: app("/Applications/Thing.app")))
         #expect(!MenuBarAppFilter.isCandidate(bundleIdentifier: "", bundleURL: app("/Applications/Thing.app")))
@@ -229,26 +231,37 @@ struct MenuBarAppTests {
         #expect(!note.isRegistered)
     }
 
-    @MainActor
-    @Test func aMenuItemsLabelSitsBesideItNotOverTheItemsBelow() throws {
-        let screen = try #require(NSScreen.primaryScreen).visibleFrame
-        // A menu item near the right of the screen: the label goes on its left
-        let item = CGRect(x: screen.maxX - 200, y: screen.maxY - 60, width: 140, height: 24)
+    @Test func aMenuItemsLabelSitsBesideItNotOverTheItemsBelow() {
+        // A 1470 x 956 display with a 33-point menu bar, in AppKit coordinates
+        let screen = CGRect(x: 0, y: 0, width: 1470, height: 923)
         let size = NSSize(width: 180, height: 36)
-        let origin = ElementLabelWindowController.originBeside(item, size: size)
+        // A menu item near the right of the screen: the label goes on its left, lined up with it
+        let item = CGRect(x: 1270, y: 860, width: 140, height: 24)
+        let origin = ElementLabelWindowController.originBeside(item, size: size, visibleFrame: screen)
         #expect(origin.x + size.width <= item.minX)
         #expect(abs((origin.y + size.height / 2) - item.midY) < 0.5)
         // Near the left edge there's no room on the left, so it goes on the right
-        let leftItem = CGRect(x: screen.minX + 20, y: screen.midY, width: 140, height: 24)
-        #expect(ElementLabelWindowController.originBeside(leftItem, size: size).x >= leftItem.maxX)
+        let leftItem = CGRect(x: 20, y: 400, width: 140, height: 24)
+        #expect(ElementLabelWindowController.originBeside(leftItem, size: size, visibleFrame: screen).x >= leftItem.maxX)
+        // No room on either side: it stays on screen
+        let wideItem = CGRect(x: 100, y: 400, width: 1300, height: 24)
+        let wideOrigin = ElementLabelWindowController.originBeside(wideItem, size: size, visibleFrame: screen)
+        #expect(wideOrigin.x + size.width <= screen.maxX - 4)
     }
 
-    @MainActor
     @Test func theMenuBarCountSitsOnTheIconsTopRightCorner() throws {
-        let icon = CGRect(x: 1811, y: 3, width: 33, height: 25)
-        let frame = try #require(MenuBarNoteBadgesController.screenFrame(forBadgeOn: icon, width: 16))
+        let screens = [CGRect(x: 0, y: 0, width: 1470, height: 956)]
+        let icon = CGRect(x: 1011, y: 3, width: 33, height: 25)
+        let frame = try #require(MenuBarNoteBadgesController.screenFrame(forBadgeOn: icon, width: 16, primaryHeight: 956, screenFrames: screens))
         #expect(frame.midX == icon.maxX - 4)
         // Its top lines up with the icon's top (AppKit measures from the bottom of the screen)
-        #expect(frame.maxY == NSScreen.primaryScreenHeight - icon.minY)
+        #expect(frame.maxY == 956 - icon.minY)
+    }
+
+    @Test func noCountWhileTheMenuBarIsHidden() {
+        // A full-screen app hides the menu bar, and its icons report frames above the screen
+        let screens = [CGRect(x: 0, y: 0, width: 1470, height: 956)]
+        let hidden = CGRect(x: 1011, y: -30, width: 33, height: 25)
+        #expect(MenuBarNoteBadgesController.screenFrame(forBadgeOn: hidden, width: 16, primaryHeight: 956, screenFrames: screens) == nil)
     }
 }

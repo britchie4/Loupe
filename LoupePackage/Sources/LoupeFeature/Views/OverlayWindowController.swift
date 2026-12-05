@@ -794,14 +794,16 @@ public final class OverlayWindowController: NSWindowController {
     }
 
     /// Open a saved note to edit it, read replies, or delete it
-    private func openNote(id: UUID) {
+    /// - Parameter elementFrameAX: Where to open it, when the caller knows where the badge was
+    ///   (a menu can close between pressing Space on a badge and the window opening)
+    private func openNote(id: UUID, elementFrameAX: CGRect? = nil) {
         guard !isPopoverActive,
               let note = annotationStore.annotations.first(where: { $0.id == id }) else {
             return
         }
         // A note inside a closed menu has no badge on screen: open it at its menu bar icon
         let badge = overlayState.annotationBadges.first(where: { $0.id == id })
-        guard let elementScreenFrame = convertAXFrameToScreen(badge?.elementFrameAX ?? frameForNoteWithoutBadge(note)) else {
+        guard let elementScreenFrame = convertAXFrameToScreen(elementFrameAX ?? badge?.elementFrameAX ?? frameForNoteWithoutBadge(note)) else {
             return
         }
 
@@ -1057,8 +1059,13 @@ public final class OverlayWindowController: NSWindowController {
     /// Where to open a note whose badge isn't on screen: its menu bar icon when its menu is
     /// closed, else where its element was when the note was made. AX coordinates.
     private func frameForNoteWithoutBadge(_ note: Annotation) -> CGRect {
-        if menuSurface == nil, isInDropdown(note),
-           let index = MenuBarNoteGrouping.iconIndex(for: note, icons: menuBarIcons, appIsMenuBarOnly: appIsMenuBarOnly) {
+        guard menuSurface == nil, isInDropdown(note) else { return note.elementFrame }
+        // Opened from a notification as inspecting starts, before the icons were first read:
+        // read them now, once (the app element waits a quarter second at most)
+        if menuBarIcons.isEmpty, let app = inspector.targetMenuBarElement {
+            menuBarIcons = MenuBarNoteGrouping.icons(of: app)
+        }
+        if let index = MenuBarNoteGrouping.iconIndex(for: note, icons: menuBarIcons, appIsMenuBarOnly: appIsMenuBarOnly) {
             return menuBarIcons[index].frame
         }
         return note.elementFrame
@@ -1095,15 +1102,15 @@ public final class OverlayWindowController: NSWindowController {
         handleMouseMoved(NSEvent.mouseLocation)
 
         // Keep what's under the pointer now: the menu closes as Loupe comes forward
-        let badgeID = overlayState.hoveredBadgeIndex.map { overlayState.annotationBadges[$0].id }
+        let badge = overlayState.hoveredBadgeIndex.map { overlayState.annotationBadges[$0] }
         let element = overlayState.highlightFrame != nil ? inspector.currentElement : nil
-        guard badgeID != nil || element != nil else { return false }
+        guard badge != nil || element != nil else { return false }
 
         NSApp.activate()
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            if let badgeID {
-                self.openNote(id: badgeID)
+            if let badge {
+                self.openNote(id: badge.id, elementFrameAX: badge.elementFrameAX)
             } else if let element {
                 self.showNewNote(for: element)
             }

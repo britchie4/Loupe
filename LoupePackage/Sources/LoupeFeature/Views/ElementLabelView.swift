@@ -234,14 +234,24 @@ public final class ElementLabelWindowController {
     /// off screen. Menus open near the right of the screen, so the left usually has room.
     /// - Parameter elementFrame: In AppKit screen coordinates (bottom-left origin)
     static func originBeside(_ elementFrame: CGRect, size: NSSize) -> NSPoint {
+        originBeside(
+            elementFrame,
+            size: size,
+            visibleFrame: (NSScreen.screen(containing: elementFrame) ?? NSScreen.primaryScreen)?.visibleFrame
+        )
+    }
+
+    /// - Parameter visibleFrame: The usable part of the element's screen, if known
+    nonisolated static func originBeside(_ elementFrame: CGRect, size: NSSize, visibleFrame visible: CGRect?) -> NSPoint {
         let gap: CGFloat = 10
-        let visible = (NSScreen.screen(containing: elementFrame) ?? NSScreen.primaryScreen)?.visibleFrame
         var x = elementFrame.minX - gap - size.width
         if let visible, x < visible.minX + 4 {
             x = elementFrame.maxX + gap
         }
         var y = elementFrame.midY - size.height / 2
         if let visible {
+            // Neither side has room (a very wide menu): stay on screen, even over the menu
+            x = min(max(x, visible.minX + 4), visible.maxX - size.width - 4)
             y = min(max(y, visible.minY + 4), visible.maxY - size.height - 4)
         }
         return NSPoint(x: x, y: y)

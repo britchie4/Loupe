@@ -18,7 +18,7 @@ final class MenuBarNoteBadgesController {
     private var windows: [(window: NSWindow, view: NSHostingView<MenuBarNoteCountView>)] = []
     private var shown: [Badge] = []
 
-    static let badgeHeight: CGFloat = 16
+    nonisolated static let badgeHeight: CGFloat = 16
 
     /// Show these badges, replacing any shown before
     func show(_ badges: [Badge]) {
@@ -52,14 +52,25 @@ final class MenuBarNoteBadgesController {
         show([])
     }
 
-    /// Where a badge sits: over the top-right corner of its icon, in AppKit screen coordinates
+    /// Where a badge sits: over the top-right corner of its icon, in AppKit screen coordinates.
+    /// Nil when the icon isn't on any screen, as when a full-screen app hides the menu bar.
     static func screenFrame(forBadgeOn iconFrame: CGRect, width: CGFloat) -> CGRect? {
-        NSScreen.appKitFrame(fromAX: CGRect(
-            x: iconFrame.maxX - 4 - width / 2,
-            y: max(0, iconFrame.minY),
+        screenFrame(
+            forBadgeOn: iconFrame,
             width: width,
-            height: badgeHeight
-        ))
+            primaryHeight: NSScreen.primaryScreenHeight,
+            screenFrames: NSScreen.screens.map(\.frame)
+        )
+    }
+
+    /// - Parameters:
+    ///   - primaryHeight: The primary screen's height, for turning AX coordinates into AppKit's
+    ///   - screenFrames: Every screen's frame, in AppKit coordinates
+    nonisolated static func screenFrame(forBadgeOn iconFrame: CGRect, width: CGFloat, primaryHeight: CGFloat, screenFrames: [CGRect]) -> CGRect? {
+        guard primaryHeight > 0 else { return nil }
+        let icon = CGRect(x: iconFrame.minX, y: primaryHeight - iconFrame.maxY, width: iconFrame.width, height: iconFrame.height)
+        guard screenFrames.contains(where: { $0.insetBy(dx: -1, dy: -1).contains(icon) }) else { return nil }
+        return CGRect(x: iconFrame.maxX - 4 - width / 2, y: icon.maxY - badgeHeight, width: width, height: badgeHeight)
     }
 
     private static func makeWindow(showing content: MenuBarNoteCountView) -> (window: NSWindow, view: NSHostingView<MenuBarNoteCountView>) {
@@ -75,7 +86,8 @@ final class MenuBarNoteBadgesController {
         window.ignoresMouseEvents = true
         // Just above the menu bar's icons, below any menu that opens
         window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
+        // Not on full-screen Spaces, where the menu bar is hidden
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
         let view = NSHostingView(rootView: content)
         window.contentView = view
         return (window, view)

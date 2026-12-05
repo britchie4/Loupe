@@ -5,17 +5,20 @@ import AppKit
 
 /// Which apps without a Dock icon belong in the app picker. Apps that live only in the menu
 /// bar (an icon that opens a menu or panel) run as "accessory" apps, which the picker used to
-/// leave out. Loupe lists them, except Apple's own helpers and helpers tucked inside another
-/// app. It doesn't ask whether the icon is showing: macOS hides icons that don't fit in a
-/// crowded menu bar, and a hidden icon's app is still one someone may be building.
+/// leave out. Loupe lists them, except Apple's own helpers and the helpers web-based apps keep
+/// in their Frameworks folder. A menu bar app can run its icon from a helper inside its own
+/// bundle (a login item), so other nested apps stay. Loupe doesn't ask whether the icon is
+/// showing: macOS hides icons that don't fit in a crowded menu bar.
 enum MenuBarAppFilter {
     static func isCandidate(bundleIdentifier: String?, bundleURL: URL?) -> Bool {
         guard let bundleIdentifier, !bundleIdentifier.isEmpty,
               // Apple's helpers (Passwords, Xcode's services and so on) can't be changed
               !bundleIdentifier.hasPrefix("com.apple."),
               let bundleURL, bundleURL.pathExtension == "app" else { return false }
-        // A helper inside another app's bundle, such as an Electron app's helper
-        return !bundleURL.deletingLastPathComponent().pathComponents.contains { $0.hasSuffix(".app") }
+        // A helper inside another app's Frameworks folder, such as an Electron app's renderer
+        let folders = bundleURL.deletingLastPathComponent().pathComponents
+        guard let outerApp = folders.firstIndex(where: { $0.hasSuffix(".app") }) else { return true }
+        return !folders[outerApp...].contains("Frameworks")
     }
 }
 
