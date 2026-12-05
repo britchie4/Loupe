@@ -342,6 +342,12 @@ public struct TargetApp: Identifiable, Hashable {
         hasher.combine(id)
     }
 
+    /// Whether the app lives only in the menu bar right now. Apps can switch while they run,
+    /// for example showing a Dock icon while their Settings window is open.
+    public var isMenuBarOnlyNow: Bool {
+        NSRunningApplication(processIdentifier: id).map { $0.activationPolicy == .accessory } ?? isMenuBarOnly
+    }
+
     public static func == (lhs: TargetApp, rhs: TargetApp) -> Bool {
         lhs.id == rhs.id
     }

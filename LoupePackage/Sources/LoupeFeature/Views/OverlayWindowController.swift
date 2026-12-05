@@ -147,6 +147,21 @@ public final class OverlayWindowController: NSWindowController {
     private let menuNoteKey = GlobalHotKey(.noteInMenu)
     /// Escape stops inspecting, while the inspected app or Loupe is in front
     private let stopKey = GlobalHotKey(.stopInspecting)
+    /// The pointer is over the open menu. Space is held only then, so typing elsewhere still
+    /// gets its spaces.
+    private var isPointerOverMenu = false
+    /// Notes confirmed to be on the open menu's items. Other menus' notes can sit at the same
+    /// spot (neighbouring menu bar icons, a closed submenu), so a matching frame isn't enough.
+    private var notesInOpenMenu: Set<UUID> = []
+    /// Whether the app lives only in the menu bar, read again as Loupe checks for menus, since
+    /// apps can gain a Dock icon (say, while their Settings window is open) and lose it again
+    private var appIsMenuBarOnly: Bool
+    /// Where each display's menu bar is, kept current with the menu checks
+    private var menuBarStrips = MenuBarGeometry.currentStrips()
+    /// Loupe's own menus (the toolbar's right-click menu) are open, so Escape should close them
+    private var isTrackingOwnMenu = false
+    /// Key-window and menu notifications from Loupe's own windows
+    private var ownWindowObservers: [NSObjectProtocol] = []
 
     public init(
         inspector: AccessibilityInspector,
@@ -160,6 +175,7 @@ public final class OverlayWindowController: NSWindowController {
         self.annotationStore = annotationStore
         self.settings = settings
         self.noteLocator = noteLocator
+        self.appIsMenuBarOnly = targetApp.isMenuBarOnlyNow
 
         // Create a transparent, borderless window (using custom subclass for click support)
         let window = OverlayWindow(
@@ -198,6 +214,7 @@ public final class OverlayWindowController: NSWindowController {
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    if self.menuSurface != nil { self.findNotesInOpenMenu() }
                     self.updateAnnotationBadges()
                     self.updateMenuBarBadges(redraw: true)
                     // Keep an open note window in step with changes made by an agent
@@ -375,11 +392,17 @@ public final class OverlayWindowController: NSWindowController {
     /// the overlay gets no mouse events) follow the pointer
     private func frameTick() {
         updateWindowFrame()
-        guard menuSurface != nil else { return }
+        guard let surface = menuSurface else { return }
         let location = NSEvent.mouseLocation
         guard location != lastPointerLocation else { return }
         lastPointerLocation = location
         handleMouseMoved(location)
+
+        let isOver = surface.frame.contains(CGPoint(x: location.x, y: NSScreen.primaryScreenHeight - location.y))
+        if isOver != isPointerOverMenu {
+            isPointerOverMenu = isOver
+            applyMouseHandling()
+        }
     }
 
     private func setupWorkspaceObservers() {
@@ -428,14 +451,32 @@ public final class OverlayWindowController: NSWindowController {
             }
         }
         workspaceObservers.append(activateObserver)
+
+        // Loupe's own popovers (the app picker, Settings) and menus take keyboard focus from
+        // the inspection; Escape should close them rather than stop inspecting
+        let local = NotificationCenter.default
+        let refresh: @Sendable (Notification) -> Void = { [weak self] note in
+            let began = note.name == NSMenu.didBeginTrackingNotification
+            let ended = note.name == NSMenu.didEndTrackingNotification
+            Task { @MainActor in
+                guard let self else { return }
+                if began { self.isTrackingOwnMenu = true }
+                if ended { self.isTrackingOwnMenu = false }
+                self.applyMouseHandling()
+            }
+        }
+        ownWindowObservers = [
+            NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
+            NSMenu.didBeginTrackingNotification, NSMenu.didEndTrackingNotification
+        ].map { local.addObserver(forName: $0, object: nil, queue: .main, using: refresh) }
     }
 
     private func updateWindowFrame() {
         // An open menu or dropdown, else the app's window. A menu-bar-only app has no window,
         // so with its menus closed the overlay steps aside, where it can't catch any clicks.
         guard let targetFrame = menuSurface?.frame
-                ?? (targetApp.isMenuBarOnly ? nil : inspector.getTargetWindowFrame()) else {
-            if targetApp.isMenuBarOnly, window?.isVisible == true {
+                ?? (appIsMenuBarOnly ? nil : inspector.getTargetWindowFrame()) else {
+            if appIsMenuBarOnly, window?.isVisible == true {
                 window?.orderOut(nil)
             }
             return
@@ -517,14 +558,14 @@ public final class OverlayWindowController: NSWindowController {
         // Menu notes stay where they were made, so only window notes need the window's frame
         let currentWindowFrame = surface == nil ? inspector.getTargetWindowFrame() : nil
         let placed: [(annotation: Annotation, elementFrame: CGRect, corner: CGPoint)] = annotationStore.annotations.compactMap { annotation in
-            guard MenuBarNoteGrouping.isInDropdown(annotation, appIsMenuBarOnly: targetApp.isMenuBarOnly) == (surface != nil) else {
+            guard isInDropdown(annotation) == (surface != nil) else {
                 return nil
             }
             // Where the element is now (it may have moved since the note was made), else where it was
             let elementFrame = noteLocator?.frame(for: annotation, currentWindowFrame: currentWindowFrame)
                 ?? annotation.elementFrame(currentWindowFrame: currentWindowFrame)
             // Only notes on the menu that's open, not another one that happens to be closed
-            if let surface, !surface.frame.intersects(elementFrame) { return nil }
+            if surface != nil, !notesInOpenMenu.contains(annotation.id) { return nil }
             guard let localFrame = convertAXFrameToLocal(elementFrame) else { return nil }
 
             // Each badge starts at the top-right corner of its element
@@ -880,30 +921,41 @@ public final class OverlayWindowController: NSWindowController {
     /// keeps working); Space adds notes only in the second case.
     private func applyMouseHandling() {
         window?.ignoresMouseEvents = !isInspectionActive || isPopoverActive || menuSurface != nil
-        menuNoteKey.setRegistered(isInspectionActive && !isPopoverActive && menuSurface != nil)
+        menuNoteKey.setRegistered(isInspectionActive && !isPopoverActive && menuSurface != nil && isPointerOverMenu)
         stopKey.setRegistered(Self.holdsEscape(
             isInspecting: isInspectionActive,
             isNoteOpen: isPopoverActive,
             isMenuOpen: menuSurface != nil,
             frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
             inspectedPID: targetApp.id,
-            loupePID: ProcessInfo.processInfo.processIdentifier
+            loupePID: ProcessInfo.processInfo.processIdentifier,
+            isLoupeBusy: isLoupeBusy
         ))
+    }
+
+    /// One of Loupe's own popovers, windows or menus has the keyboard: the app picker,
+    /// Settings, setup, or the toolbar's right-click menu
+    private var isLoupeBusy: Bool {
+        if isTrackingOwnMenu { return true }
+        guard let key = NSApp.keyWindow else { return false }
+        return key !== window && !exclusionWindows.contains(key)
     }
 
     /// Whether Escape should stop inspecting right now. Only while the inspected app or Loupe
     /// is in front, so Escape keeps working in other apps. An open menu or note window closes
-    /// with Escape itself, so Loupe lets go of it then.
+    /// with Escape itself, and so do Loupe's own popovers and menus, so Loupe lets go of it then.
     nonisolated static func holdsEscape(
         isInspecting: Bool,
         isNoteOpen: Bool,
         isMenuOpen: Bool,
         frontmostPID: pid_t?,
         inspectedPID: pid_t,
-        loupePID: pid_t
+        loupePID: pid_t,
+        isLoupeBusy: Bool
     ) -> Bool {
         guard isInspecting, !isNoteOpen, !isMenuOpen, let frontmostPID else { return false }
-        return frontmostPID == inspectedPID || frontmostPID == loupePID
+        if frontmostPID == inspectedPID { return true }
+        return frontmostPID == loupePID && !isLoupeBusy
     }
 
     private func startSurfaceTracking() {
@@ -916,14 +968,17 @@ public final class OverlayWindowController: NSWindowController {
 
     /// See whether the app opened or closed a menu, and follow it
     private func checkMenuSurface() {
+        appIsMenuBarOnly = targetApp.isMenuBarOnlyNow
+        menuBarStrips = MenuBarGeometry.currentStrips()
         let surface = isInspectionActive
-            ? MenuSurfaceFinder.current(pid: targetApp.id, isMenuBarOnly: targetApp.isMenuBarOnly)
+            ? MenuSurfaceFinder.current(pid: targetApp.id, isMenuBarOnly: appIsMenuBarOnly, menuBarStrips: menuBarStrips)
             : nil
         if surface != menuSurface {
             // A submenu opening or closing only changes the frame, which the next display
             // frame picks up; a menu opening or closing changes how the overlay behaves
             let modeChanged = (surface == nil) != (menuSurface == nil)
             menuSurface = surface
+            findNotesInOpenMenu()
             if modeChanged { menuModeDidChange() }
         } else if menuSurface != nil, window?.isVisible == false {
             // Hidden when another app came forward, but the menu is still open
@@ -938,6 +993,7 @@ public final class OverlayWindowController: NSWindowController {
         overlayState.hoveredBadgeIndex = nil
         elementLabelController.hide()
         lastPointerLocation = nil
+        isPointerOverMenu = false
         applyMouseHandling()
 
         // Just above an open menu, so the highlight shows on top of it; the label one higher
@@ -955,9 +1011,7 @@ public final class OverlayWindowController: NSWindowController {
     /// are closed: an open menu shows each note on its item instead.
     /// - Parameter redraw: Recount from the icons already read, for when notes or the menu changed
     private func updateMenuBarBadges(redraw: Bool = false) {
-        let isMenuBarOnly = targetApp.isMenuBarOnly
-        guard isInspectionActive, menuSurface == nil,
-              annotationStore.annotations.contains(where: { MenuBarNoteGrouping.isInDropdown($0, appIsMenuBarOnly: isMenuBarOnly) }) else {
+        guard isInspectionActive, menuSurface == nil, annotationStore.annotations.contains(where: isInDropdown) else {
             menuBarBadges.hide()
             return
         }
@@ -988,9 +1042,8 @@ public final class OverlayWindowController: NSWindowController {
 
     /// Draw the counts on the menu bar icons last read
     private func showMenuBarCounts() {
-        let isMenuBarOnly = targetApp.isMenuBarOnly
-        let notes = annotationStore.annotations.filter { MenuBarNoteGrouping.isInDropdown($0, appIsMenuBarOnly: isMenuBarOnly) }
-        let counts = MenuBarNoteGrouping.counts(for: notes, icons: menuBarIcons, appIsMenuBarOnly: isMenuBarOnly)
+        let notes = annotationStore.annotations.filter(isInDropdown)
+        let counts = MenuBarNoteGrouping.counts(for: notes, icons: menuBarIcons, appIsMenuBarOnly: appIsMenuBarOnly)
         menuBarBadges.show(counts.keys.sorted().map { index in
             let count = counts[index]!
             return MenuBarNoteBadgesController.Badge(
@@ -1004,12 +1057,32 @@ public final class OverlayWindowController: NSWindowController {
     /// Where to open a note whose badge isn't on screen: its menu bar icon when its menu is
     /// closed, else where its element was when the note was made. AX coordinates.
     private func frameForNoteWithoutBadge(_ note: Annotation) -> CGRect {
-        let isMenuBarOnly = targetApp.isMenuBarOnly
-        if menuSurface == nil, MenuBarNoteGrouping.isInDropdown(note, appIsMenuBarOnly: isMenuBarOnly),
-           let index = MenuBarNoteGrouping.iconIndex(for: note, icons: menuBarIcons, appIsMenuBarOnly: isMenuBarOnly) {
+        if menuSurface == nil, isInDropdown(note),
+           let index = MenuBarNoteGrouping.iconIndex(for: note, icons: menuBarIcons, appIsMenuBarOnly: appIsMenuBarOnly) {
             return menuBarIcons[index].frame
         }
         return note.elementFrame
+    }
+
+    /// Whether a note is inside one of the app's menus or menu bar panels
+    private func isInDropdown(_ note: Annotation) -> Bool {
+        MenuBarNoteGrouping.isInDropdown(note, appIsMenuBarOnly: appIsMenuBarOnly, menuBarStrips: menuBarStrips)
+    }
+
+    /// Work out which notes belong to the menu that's open: their element has to be at their
+    /// spot now. Runs when a menu or submenu opens and when notes change, not every frame.
+    private func findNotesInOpenMenu() {
+        guard let surface = menuSurface, let app = inspector.targetMenuBarElement else {
+            notesInOpenMenu = []
+            return
+        }
+        notesInOpenMenu = Set(annotationStore.annotations.filter { note in
+            guard isInDropdown(note) else { return false }
+            // Menu notes stay where they were made
+            let frame = noteLocator?.frame(for: note, currentWindowFrame: nil) ?? note.elementFrame
+            return surface.frame.intersects(frame)
+                && ElementSearch.isShowing(ElementFingerprint(annotation: note), at: frame, in: app)
+        }.map(\.id))
     }
 
     /// Add a note to whatever is under the pointer, or open the note whose badge is there.
@@ -1062,6 +1135,8 @@ public final class OverlayWindowController: NSWindowController {
         menuBarBadges.hide()
         menuNoteKey.unregister()
         stopKey.unregister()
+        ownWindowObservers.forEach { NotificationCenter.default.removeObserver($0) }
+        ownWindowObservers.removeAll()
 
         // Hide element label
         elementLabelController.hide()

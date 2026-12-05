@@ -174,7 +174,7 @@ public final class AppCoordinator {
         // Bring target app forward AFTER overlay is shown
         // (showWindow can steal focus, so activate must come last).
         // A menu-bar-only app has no window to bring forward; its menus open from its icon.
-        if !app.isMenuBarOnly, let runningApp = NSRunningApplication(processIdentifier: app.id) {
+        if !app.isMenuBarOnlyNow, let runningApp = NSRunningApplication(processIdentifier: app.id) {
             runningApp.activate(options: [])
         }
 
@@ -443,7 +443,7 @@ public final class AppCoordinator {
         // The note points at something in the app, so the app has to be in front first.
         // A menu-bar-only app has nothing to bring forward: its note opens at its menu bar icon.
         Task { [weak self] in
-            if !app.isMenuBarOnly {
+            if !app.isMenuBarOnlyNow {
                 await self?.bringToFront(app)
             }
             self?.overlayController?.showNote(id: id)

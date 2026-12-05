@@ -35,19 +35,19 @@ struct MenuBarAppTests {
 
     @Test func anOrdinaryWindowIsNotAMenu() {
         let windows = [window(0, CGRect(x: 100, y: 100, width: 800, height: 600))]
-        #expect(MenuSurfaceFinder.surface(in: windows, pid: pid, isMenuBarOnly: false) == nil)
+        #expect(MenuSurfaceFinder.surface(in: windows, pid: pid, isMenuBarOnly: false, menuBarStrips: strips) == nil)
     }
 
     @Test func aPopUpMenuIsFound() {
         let menu = CGRect(x: 1763, y: -41, width: 291, height: 243)
         let windows = [window(0, CGRect(x: 0, y: 0, width: 800, height: 600)), window(101, menu)]
-        #expect(MenuSurfaceFinder.surface(in: windows, pid: pid, isMenuBarOnly: false) == MenuSurface(frame: menu, layer: 101))
+        #expect(MenuSurfaceFinder.surface(in: windows, pid: pid, isMenuBarOnly: false, menuBarStrips: strips) == MenuSurface(frame: menu, layer: 101))
     }
 
     @Test func aMenuAndItsSubmenuAreCoveredTogether() {
         let menu = CGRect(x: 100, y: 30, width: 200, height: 300)
         let submenu = CGRect(x: 300, y: 120, width: 180, height: 200)
-        let surface = MenuSurfaceFinder.surface(in: [window(101, menu), window(101, submenu)], pid: pid, isMenuBarOnly: false)
+        let surface = MenuSurfaceFinder.surface(in: [window(101, menu), window(101, submenu)], pid: pid, isMenuBarOnly: false, menuBarStrips: strips)
         #expect(surface?.frame == menu.union(submenu))
     }
 
@@ -58,14 +58,33 @@ struct MenuBarAppTests {
             window(101, CGRect(x: 0, y: 0, width: 200, height: 200), alpha: 0),
             window(101, CGRect(x: 0, y: 0, width: 1, height: 1))
         ]
-        #expect(MenuSurfaceFinder.surface(in: windows, pid: pid, isMenuBarOnly: false) == nil)
+        #expect(MenuSurfaceFinder.surface(in: windows, pid: pid, isMenuBarOnly: false, menuBarStrips: strips) == nil)
     }
 
-    @Test func anyWindowOfAMenuBarOnlyAppIsItsDropdown() {
-        // A menu bar panel can sit at any level; a menu-bar-only app has no other windows
-        let panel = CGRect(x: 1500, y: 30, width: 260, height: 180)
-        #expect(MenuSurfaceFinder.surface(in: [window(0, panel)], pid: pid, isMenuBarOnly: true) == MenuSurface(frame: panel, layer: 0))
-        #expect(MenuSurfaceFinder.surface(in: [window(0, panel)], pid: pid, isMenuBarOnly: false) == nil)
+    /// The menu bar of a 1470-point-wide display, 33 points tall
+    private let strips = [CGRect(x: 0, y: 0, width: 1470, height: 33)]
+
+    @Test func aMenuBarAppsPanelHangingFromTheMenuBarIsItsDropdown() {
+        // A menu bar panel can open at any level, just below the menu bar
+        let panel = CGRect(x: 1100, y: 30, width: 260, height: 180)
+        #expect(MenuSurfaceFinder.surface(in: [window(0, panel)], pid: pid, isMenuBarOnly: true, menuBarStrips: strips) == MenuSurface(frame: panel, layer: 0))
+        #expect(MenuSurfaceFinder.surface(in: [window(0, panel)], pid: pid, isMenuBarOnly: false, menuBarStrips: strips) == nil)
+    }
+
+    @Test func aMenuBarAppsSettingsWindowIsNotADropdown() {
+        // Out on the screen, not hanging from the menu bar: Space stays with whoever is typing
+        let settings = CGRect(x: 400, y: 300, width: 500, height: 400)
+        #expect(MenuSurfaceFinder.surface(in: [window(0, settings)], pid: pid, isMenuBarOnly: true, menuBarStrips: strips) == nil)
+    }
+
+    @Test func aMenuBarIconDrawnAsAWindowIsNotAnOpenMenu() {
+        // Some macOS versions draw each menu bar icon as a window of its app, at the status bar's level
+        let icon = CGRect(x: 1100, y: 0, width: 33, height: 33)
+        #expect(MenuSurfaceFinder.surface(in: [window(25, icon)], pid: pid, isMenuBarOnly: false, menuBarStrips: strips) == nil)
+        #expect(MenuSurfaceFinder.surface(in: [window(25, icon)], pid: pid, isMenuBarOnly: true, menuBarStrips: strips) == nil)
+        // Its menu, open below it, still counts (the window server includes the shadow above)
+        let menu = CGRect(x: 1030, y: -41, width: 291, height: 243)
+        #expect(MenuSurfaceFinder.surface(in: [window(25, icon), window(101, menu)], pid: pid, isMenuBarOnly: false, menuBarStrips: strips)?.frame == menu)
     }
 
     // MARK: Notes inside menus
@@ -80,7 +99,7 @@ struct MenuBarAppTests {
         ]
     }
 
-    private func note(role: String, path: [HierarchyNode] = [], status: NoteStatus = .pending) -> Annotation {
+    private func note(role: String, path: [HierarchyNode] = [], window: CGRect? = nil, status: NoteStatus = .pending) -> Annotation {
         Annotation(
             badgeNumber: 1,
             text: "Rename",
@@ -88,15 +107,18 @@ struct MenuBarAppTests {
             elementRole: role,
             elementIdentifier: nil,
             hierarchyPath: path,
+            windowFrame: window,
             status: status
         )
     }
 
     @Test func menuItemsAreInsideDropdownsAndWindowElementsAreNot() {
-        #expect(MenuBarNoteGrouping.isInDropdown(note(role: "AXMenuItem", path: menuPath("List")), appIsMenuBarOnly: false))
-        #expect(!MenuBarNoteGrouping.isInDropdown(note(role: "AXButton"), appIsMenuBarOnly: false))
-        // Everything a menu-bar-only app shows opens from its icon, panels included
-        #expect(MenuBarNoteGrouping.isInDropdown(note(role: "AXButton"), appIsMenuBarOnly: true))
+        #expect(MenuBarNoteGrouping.isInDropdown(note(role: "AXMenuItem", path: menuPath("List")), appIsMenuBarOnly: false, menuBarStrips: strips))
+        #expect(!MenuBarNoteGrouping.isInDropdown(note(role: "AXButton"), appIsMenuBarOnly: false, menuBarStrips: strips))
+        // In a menu bar app's panel, which hangs from the menu bar
+        #expect(MenuBarNoteGrouping.isInDropdown(note(role: "AXButton", window: CGRect(x: 1100, y: 30, width: 260, height: 180)), appIsMenuBarOnly: true, menuBarStrips: strips))
+        // In the same app's Settings window, out on the screen
+        #expect(!MenuBarNoteGrouping.isInDropdown(note(role: "AXButton", window: CGRect(x: 400, y: 300, width: 500, height: 400)), appIsMenuBarOnly: true, menuBarStrips: strips))
     }
 
     @Test func aMenuNoteRemembersItsMenuBarItem() {
@@ -178,10 +200,10 @@ struct MenuBarAppTests {
     }
 
     @Test func escapeStopsInspectingOnlyInTheInspectedAppOrLoupe() {
-        func holds(inspecting: Bool = true, note: Bool = false, menu: Bool = false, front: pid_t? = 10) -> Bool {
+        func holds(inspecting: Bool = true, note: Bool = false, menu: Bool = false, front: pid_t? = 10, loupeBusy: Bool = false) -> Bool {
             OverlayWindowController.holdsEscape(
                 isInspecting: inspecting, isNoteOpen: note, isMenuOpen: menu,
-                frontmostPID: front, inspectedPID: 10, loupePID: 20
+                frontmostPID: front, inspectedPID: 10, loupePID: 20, isLoupeBusy: loupeBusy
             )
         }
         #expect(holds())                       // in the inspected app
@@ -191,6 +213,9 @@ struct MenuBarAppTests {
         #expect(!holds(note: true))            // Escape closes the note window
         #expect(!holds(inspecting: false))
         #expect(!holds(front: nil))
+        // Loupe's own app picker, Settings popover or right-click menu closes with Escape
+        #expect(!holds(front: 20, loupeBusy: true))
+        #expect(holds(front: 10, loupeBusy: true))
         #expect(GlobalHotKey.Key.stopInspecting.displayText == "Esc")
     }
 

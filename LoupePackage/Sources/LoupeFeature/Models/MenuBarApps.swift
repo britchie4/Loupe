@@ -19,6 +19,42 @@ enum MenuBarAppFilter {
     }
 }
 
+// MARK: - Where the menu bar is
+
+/// Where each display's menu bar is, in AX coordinates (top-left origin of the primary screen)
+enum MenuBarGeometry {
+    /// How far below a menu bar a window's top can be and still hang from it, as a menu bar
+    /// app's panel does
+    static let hangingRoom: CGFloat = 24
+
+    /// Each display's menu bar strip right now
+    @MainActor
+    static func currentStrips() -> [CGRect] {
+        let primaryHeight = NSScreen.primaryScreenHeight
+        return NSScreen.screens.map { screen in
+            // The visible frame leaves out the menu bar; with an auto-hiding menu bar it doesn't,
+            // so assume the usual height then
+            let height = max(screen.frame.maxY - screen.visibleFrame.maxY, 24)
+            return CGRect(x: screen.frame.minX, y: primaryHeight - screen.frame.maxY, width: screen.frame.width, height: height)
+        }
+    }
+
+    /// The window sits inside a menu bar. Some macOS versions draw each menu bar icon as a
+    /// window of the app that owns it, at the status bar's level, which isn't an open menu.
+    static func isInMenuBar(_ frame: CGRect, strips: [CGRect]) -> Bool {
+        strips.contains { $0.insetBy(dx: 0, dy: -2).contains(frame) }
+    }
+
+    /// The window hangs from a menu bar, as a menu bar app's panel does, rather than sitting
+    /// out on the screen like a Settings window
+    static func hangsFromMenuBar(_ frame: CGRect, strips: [CGRect]) -> Bool {
+        strips.contains { strip in
+            frame.minX < strip.maxX && frame.maxX > strip.minX
+                && frame.maxY > strip.maxY && frame.minY <= strip.maxY + hangingRoom
+        }
+    }
+}
+
 // MARK: - Open menus and dropdowns
 
 /// A menu, dropdown or menu bar panel the inspected app has open
@@ -44,19 +80,23 @@ enum MenuSurfaceFinder {
     }
 
     /// Window levels from here up are menus and dropdowns (main menu 24, status bar 25,
-    /// pop-up menus 101). Ordinary and floating windows sit below.
+    /// pop-up menus 101). Ordinary and floating windows sit below; tooltips (200) and anything
+    /// above stay out.
     static let menuLayers = 20..<200
 
-    /// Menu-bar-only apps have no ordinary windows, so any window they show is their dropdown.
-    /// Tooltips (200) and anything above stay out either way.
-    static let menuBarOnlyLayers = 0..<200
-
     /// The app's open menus and dropdowns, or nil when it has none
-    static func surface(in windows: [WindowInfo], pid: pid_t, isMenuBarOnly: Bool) -> MenuSurface? {
-        let layers = isMenuBarOnly ? menuBarOnlyLayers : menuLayers
-        let open = windows.filter {
-            $0.pid == pid && layers.contains($0.layer) && $0.alpha > 0
-                && $0.bounds.width > 1 && $0.bounds.height > 1
+    /// - Parameters:
+    ///   - isMenuBarOnly: The app lives only in the menu bar, so a panel hanging from the menu
+    ///     bar counts too, at whatever level it opens. Its other windows (a Settings window) don't.
+    ///   - menuBarStrips: Where each display's menu bar is (`MenuBarGeometry.currentStrips()`)
+    static func surface(in windows: [WindowInfo], pid: pid_t, isMenuBarOnly: Bool, menuBarStrips: [CGRect]) -> MenuSurface? {
+        let open = windows.filter { window in
+            guard window.pid == pid, window.alpha > 0, window.bounds.width > 1, window.bounds.height > 1,
+                  window.layer < menuLayers.upperBound,
+                  // A menu bar icon drawn as a window, not an open menu
+                  !MenuBarGeometry.isInMenuBar(window.bounds, strips: menuBarStrips) else { return false }
+            return menuLayers.contains(window.layer)
+                || (isMenuBarOnly && window.layer >= 0 && MenuBarGeometry.hangsFromMenuBar(window.bounds, strips: menuBarStrips))
         }
         guard let first = open.first else { return nil }
         let frame = open.dropFirst().reduce(first.bounds) { $0.union($1.bounds) }
@@ -64,8 +104,8 @@ enum MenuSurfaceFinder {
     }
 
     /// The app's open menus and dropdowns right now
-    static func current(pid: pid_t, isMenuBarOnly: Bool) -> MenuSurface? {
-        surface(in: onScreenWindows(of: pid), pid: pid, isMenuBarOnly: isMenuBarOnly)
+    static func current(pid: pid_t, isMenuBarOnly: Bool, menuBarStrips: [CGRect]) -> MenuSurface? {
+        surface(in: onScreenWindows(of: pid), pid: pid, isMenuBarOnly: isMenuBarOnly, menuBarStrips: menuBarStrips)
     }
 
     /// The app's on-screen windows, from the window server. Other apps' windows are skipped
@@ -98,10 +138,12 @@ struct MenuBarItemIcon: Equatable, Sendable {
 /// Notes inside a menu or dropdown can only sit on their item while it's open. While it's
 /// closed, Loupe counts them on the menu bar icon they belong to.
 enum MenuBarNoteGrouping {
-    /// Whether a note is on something inside a menu or dropdown: a menu item, or anything in
-    /// a menu-bar-only app (which has nothing outside its menus and panels).
-    static func isInDropdown(_ note: Annotation, appIsMenuBarOnly: Bool) -> Bool {
-        appIsMenuBarOnly || !NoteLocator.isTrackable(note)
+    /// Whether a note is on something inside a menu or dropdown: a menu item, or something in a
+    /// menu-bar-only app's panel (a window hanging from the menu bar)
+    static func isInDropdown(_ note: Annotation, appIsMenuBarOnly: Bool, menuBarStrips: [CGRect]) -> Bool {
+        if !NoteLocator.isTrackable(note) { return true }
+        guard appIsMenuBarOnly else { return false }
+        return note.windowFrame.map { MenuBarGeometry.hangsFromMenuBar($0, strips: menuBarStrips) } ?? true
     }
 
     /// The name of the menu bar item a note's menu hangs from, if the note is in a menu

@@ -265,6 +265,11 @@ enum ElementSearch {
         return result
     }
 
+    /// Whether the note's element is at its spot now, confidently matched. Reads only.
+    static func isShowing(_ fingerprint: ElementFingerprint, at frame: CGRect, in app: AXUIElement) -> Bool {
+        checkSpot(for: fingerprint, at: frame, in: app).confident != nil
+    }
+
     /// Check the element under a badge's spot, and a few of its ancestors
     private static func checkSpot(
         for fingerprint: ElementFingerprint,
