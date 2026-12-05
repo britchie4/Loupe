@@ -169,9 +169,11 @@ public struct FloatingToolbarView: View {
             .regular.interactive(!isExpanded),
             in: RoundedRectangle(cornerRadius: isExpanded ? 14 : Self.iconGlassSize / 2, style: .continuous)
         )
-        // Collapsed, the circle sits 6 points in from the top and 10 from the right,
-        // giving the 58 x 50 footprint the window expects
-        .padding(.top, isExpanded ? 0 : 6)
+        // Collapsed, the circle sits 3 points in from the top and bottom and 10 from the right,
+        // giving the 58 x 50 footprint the window expects. The glass draws its edge a little
+        // outside the circle, so it needs room on every side or the window clips it.
+        .padding(.top, isExpanded ? 0 : 3)
+        .padding(.bottom, isExpanded ? 0 : 3)
         .padding(.trailing, isExpanded ? 0 : 10)
         .padding(.leading, isExpanded ? 0 : 4)
         .animation(.bouncy, value: isExpanded)
