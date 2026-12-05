@@ -22,7 +22,7 @@ Loupe is a free Mac app I built for working with coding agents. You point at a b
 
 ## How it works
 
-1. **Point.** Open Loupe and pick the app you're working on, or press ⌃⌥⌘L while you're in it. As you move over it, Loupe highlights whatever is under your pointer and tells you what it is.
+1. **Point.** Open Loupe and pick the app you're working on, or press ⌃⌘L while you're in it. As you move over it, Loupe highlights whatever is under your pointer and tells you what it is.
 2. **Leave a note.** Click the thing you want changed and write the change in your own words. In a menu or a menu bar app's dropdown, point at the item and press the spacebar instead, since a click there would choose it. The note gets a numbered badge so you can see where it is. The badge stays with that button or label, even after your agent moves it.
 3. **Hand it off.** Tell your agent "Check my Loupe notes". It reads them, asks you on the note if something isn't clear, makes the change in your code, and turns the badge green.
 

@@ -164,12 +164,12 @@ struct MenuBarAppTests {
     @MainActor
     @Test func theShortcutsAreWrittenTheSameEverywhere() {
         #expect(GlobalHotKey.Key.noteInMenu.displayText == "Space")
-        #expect(GlobalHotKey.Key.toggleInspection.displayText == "⌃⌥⌘L")
+        #expect(GlobalHotKey.Key.toggleInspection.displayText == "⌃⌘L")
         #expect(OverlayWindowController.menuNoteHint == "Press the spacebar to add a note")
         // In a menu a click would choose the item, so a badge's note opens with the spacebar
         #expect(OverlayWindowController.menuOpenHint == "Press the spacebar to open.")
         #expect(OverlayWindowController.clickToOpenHint == "Click to open.")
-        #expect(ShortcutSettingsSection.explanation.contains("⌃⌥⌘L works from any app"))
+        #expect(ShortcutSettingsSection.explanation.contains("⌃⌘L works from any app"))
         #expect(ShortcutSettingsSection.explanation.contains("press the spacebar"))
         // Copy people read never uses em dashes
         for text in [ShortcutSettingsSection.explanation, OverlayWindowController.menuNoteHint, OverlayWindowController.menuOpenHint] {

@@ -18,13 +18,13 @@ public final class GlobalHotKey {
         /// Spoken form, for VoiceOver
         public let accessibilityText: String
 
-        /// ⌃⌥⌘L: start or stop inspecting, from any app. Held the whole time Loupe runs, so
-        /// it avoids ⌥⌘L, which Finder and Safari use for Downloads.
+        /// ⌃⌘L: start or stop inspecting, from any app. Held the whole time Loupe runs, so it
+        /// avoids ⌥⌘L (Downloads in Finder and Safari) and ⇧⌘L (Xcode's Library).
         public static let toggleInspection = Key(
             keyCode: UInt32(kVK_ANSI_L),
-            modifiers: UInt32(controlKey | optionKey | cmdKey),
-            displayText: "⌃⌥⌘L",
-            accessibilityText: "Control Option Command L"
+            modifiers: UInt32(controlKey | cmdKey),
+            displayText: "⌃⌘L",
+            accessibilityText: "Control Command L"
         )
 
         /// Space: add a note to the menu item under the pointer. In a menu a click chooses the

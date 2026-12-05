@@ -82,7 +82,7 @@ public final class AppCoordinator {
     /// Apps the person switched to, most recent first, so the picker can list them first
     private var recentAppIDs: [pid_t] = []
 
-    /// ⌃⌥⌘L: starts or stops inspecting, from any app. Held while Loupe runs.
+    /// ⌃⌘L: starts or stops inspecting, from any app. Held while Loupe runs.
     public let inspectionShortcut = GlobalHotKey(.toggleInspection)
 
     // MARK: - Initialization
@@ -191,7 +191,7 @@ public final class AppCoordinator {
         overlayController = nil
     }
 
-    /// ⌃⌥⌘L: stop inspecting if Loupe is, otherwise start inspecting the app in front
+    /// ⌃⌘L: stop inspecting if Loupe is, otherwise start inspecting the app in front
     /// (or the app already picked, when Loupe itself or an app it can't inspect is in front)
     func toggleInspectionFromShortcut() {
         if floatingToolbar.isExpanded {
