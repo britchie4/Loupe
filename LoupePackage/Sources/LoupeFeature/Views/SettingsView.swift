@@ -72,6 +72,7 @@ public struct SettingsView: View {
 /// Shows Loupe's keyboard shortcuts and when each one works
 struct ShortcutSettingsSection: View {
     static let toggleTitle = "Start or stop inspecting"
+    static let stopTitle = "Stop inspecting"
     static let noteInMenuTitle = "Add a note in a menu"
     static let explanation = "\(GlobalHotKey.Key.toggleInspection.displayText) works from any app and inspects the app you're in. In menus and menu bar dropdowns, a click chooses the item, so point at it and press the spacebar instead."
 
@@ -83,6 +84,7 @@ struct ShortcutSettingsSection: View {
                 .foregroundStyle(.primary)
 
             row(Self.toggleTitle, key: .toggleInspection)
+            row(Self.stopTitle, key: .stopInspecting)
             row(Self.noteInMenuTitle, key: .noteInMenu)
 
             Text(Self.explanation)

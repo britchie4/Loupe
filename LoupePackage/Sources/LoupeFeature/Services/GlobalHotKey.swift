@@ -27,6 +27,17 @@ public final class GlobalHotKey {
             accessibilityText: "Control Command L"
         )
 
+        /// Escape: stop inspecting. Held only while Loupe is inspecting and the inspected app (or
+        /// Loupe) is in front, and let go for open menus and note windows, which close with
+        /// Escape themselves. Without it, Escape went to the inspected app, which Loupe hands
+        /// the keyboard to when inspecting starts.
+        public static let stopInspecting = Key(
+            keyCode: UInt32(kVK_Escape),
+            modifiers: 0,
+            displayText: "Esc",
+            accessibilityText: "Escape"
+        )
+
         /// Space: add a note to the menu item under the pointer. In a menu a click chooses the
         /// item, so Loupe holds Space only while a menu is open under its highlight, and lets
         /// it go the moment the menu closes or a note window opens (so spaces type normally).

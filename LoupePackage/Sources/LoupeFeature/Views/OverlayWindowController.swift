@@ -143,6 +143,8 @@ public final class OverlayWindowController: NSWindowController {
     /// Space adds a note to the menu item under the pointer. Held only while a menu is open
     /// and no note window is, so spaces type normally everywhere else.
     private let menuNoteKey = GlobalHotKey(.noteInMenu)
+    /// Escape stops inspecting, while the inspected app or Loupe is in front
+    private let stopKey = GlobalHotKey(.stopInspecting)
 
     public init(
         inspector: AccessibilityInspector,
@@ -180,6 +182,9 @@ public final class OverlayWindowController: NSWindowController {
         startTracking()
         setupWorkspaceObservers()
         startSurfaceTracking()
+        stopKey.onPress = { [weak self] in
+            self?.onRequestCollapse?()
+        }
         menuNoteKey.onPress = { [weak self] in
             guard self?.captureUnderPointer() == true else {
                 // Nothing of the inspected app under the pointer
@@ -384,6 +389,9 @@ public final class OverlayWindowController: NSWindowController {
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
                 return
             }
+
+            // Escape belongs to Loupe only while the inspected app or Loupe is in front
+            Task { @MainActor in self?.applyMouseHandling() }
 
             if app.processIdentifier == targetPid {
                 // Target app became active - show overlay
@@ -871,6 +879,29 @@ public final class OverlayWindowController: NSWindowController {
     private func applyMouseHandling() {
         window?.ignoresMouseEvents = !isInspectionActive || isPopoverActive || menuSurface != nil
         menuNoteKey.setRegistered(isInspectionActive && !isPopoverActive && menuSurface != nil)
+        stopKey.setRegistered(Self.holdsEscape(
+            isInspecting: isInspectionActive,
+            isNoteOpen: isPopoverActive,
+            isMenuOpen: menuSurface != nil,
+            frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+            inspectedPID: targetApp.id,
+            loupePID: ProcessInfo.processInfo.processIdentifier
+        ))
+    }
+
+    /// Whether Escape should stop inspecting right now. Only while the inspected app or Loupe
+    /// is in front, so Escape keeps working in other apps. An open menu or note window closes
+    /// with Escape itself, so Loupe lets go of it then.
+    nonisolated static func holdsEscape(
+        isInspecting: Bool,
+        isNoteOpen: Bool,
+        isMenuOpen: Bool,
+        frontmostPID: pid_t?,
+        inspectedPID: pid_t,
+        loupePID: pid_t
+    ) -> Bool {
+        guard isInspecting, !isNoteOpen, !isMenuOpen, let frontmostPID else { return false }
+        return frontmostPID == inspectedPID || frontmostPID == loupePID
     }
 
     private func startSurfaceTracking() {
@@ -1058,6 +1089,7 @@ public final class OverlayWindowController: NSWindowController {
         stopPointerTracking()
         menuBarBadges.hide()
         menuNoteKey.unregister()
+        stopKey.unregister()
 
         // Hide element label
         elementLabelController.hide()

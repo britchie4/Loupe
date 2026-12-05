@@ -177,6 +177,23 @@ struct MenuBarAppTests {
         }
     }
 
+    @Test func escapeStopsInspectingOnlyInTheInspectedAppOrLoupe() {
+        func holds(inspecting: Bool = true, note: Bool = false, menu: Bool = false, front: pid_t? = 10) -> Bool {
+            OverlayWindowController.holdsEscape(
+                isInspecting: inspecting, isNoteOpen: note, isMenuOpen: menu,
+                frontmostPID: front, inspectedPID: 10, loupePID: 20
+            )
+        }
+        #expect(holds())                       // in the inspected app
+        #expect(holds(front: 20))              // in Loupe, right after opening its toolbar
+        #expect(!holds(front: 30))             // another app keeps its Escape
+        #expect(!holds(menu: true))            // Escape closes the open menu
+        #expect(!holds(note: true))            // Escape closes the note window
+        #expect(!holds(inspecting: false))
+        #expect(!holds(front: nil))
+        #expect(GlobalHotKey.Key.stopInspecting.displayText == "Esc")
+    }
+
     @MainActor
     @Test func eachShortcutGetsItsOwnHotKey() {
         let toggle = GlobalHotKey(.toggleInspection)
