@@ -8,19 +8,19 @@ private let hotKeySignature: OSType = 0x4C_4F_55_50
 /// another app's menu is open, and that app never sees the key press. So Loupe holds each one
 /// only for as long as it needs it.
 @MainActor
-public final class GlobalHotKey {
+final class GlobalHotKey {
     /// A key and its modifiers, and how Loupe writes them
-    public struct Key: Sendable {
+    struct Key: Sendable {
         let keyCode: UInt32
         let modifiers: UInt32
         /// How the shortcut is written in Loupe's interface
-        public let displayText: String
+        let displayText: String
         /// Spoken form, for VoiceOver
-        public let accessibilityText: String
+        let accessibilityText: String
 
         /// ⌃⌘L: start or stop inspecting, from any app. Held the whole time Loupe runs, so it
         /// avoids ⌥⌘L (Downloads in Finder and Safari) and ⇧⌘L (Xcode's Library).
-        public static let toggleInspection = Key(
+        static let toggleInspection = Key(
             keyCode: UInt32(kVK_ANSI_L),
             modifiers: UInt32(controlKey | cmdKey),
             displayText: "⌃⌘L",
@@ -31,7 +31,7 @@ public final class GlobalHotKey {
         /// Loupe) is in front, and let go for open menus and note windows, which close with
         /// Escape themselves. Without it, Escape went to the inspected app, which Loupe hands
         /// the keyboard to when inspecting starts.
-        public static let stopInspecting = Key(
+        static let stopInspecting = Key(
             keyCode: UInt32(kVK_Escape),
             modifiers: 0,
             displayText: "Esc",
@@ -41,7 +41,7 @@ public final class GlobalHotKey {
         /// Space: add a note to the menu item under the pointer. In a menu a click chooses the
         /// item, so Loupe holds Space only while a menu is open under its highlight, and lets
         /// it go the moment the menu closes or a note window opens (so spaces type normally).
-        public static let noteInMenu = Key(
+        static let noteInMenu = Key(
             keyCode: UInt32(kVK_Space),
             modifiers: 0,
             displayText: "Space",
@@ -49,28 +49,27 @@ public final class GlobalHotKey {
         )
     }
 
-    public let key: Key
+    let key: Key
 
     /// Called when the person presses the shortcut
-    public var onPress: (() -> Void)?
+    var onPress: (() -> Void)?
 
     /// Whether Loupe holds the shortcut right now
-    public var isRegistered: Bool { hotKey != nil }
+    var isRegistered: Bool { hotKey != nil }
 
     private var hotKey: EventHotKeyRef?
     private let id: UInt32
 
-    public init(_ key: Key) {
+    init(_ key: Key) {
         self.key = key
         id = Self.nextID
         Self.nextID += 1
     }
 
-    /// Start listening. Does nothing if Loupe already holds it.
-    /// - Returns: false when another app has already taken the shortcut
-    @discardableResult
-    public func register() -> Bool {
-        guard hotKey == nil else { return true }
+    /// Start listening. Does nothing if Loupe already holds it; logs when another app has
+    /// already taken the shortcut.
+    func register() {
+        guard hotKey == nil else { return }
         Self.installHandlerIfNeeded()
         var ref: EventHotKeyRef?
         let status = RegisterEventHotKey(
@@ -83,22 +82,21 @@ public final class GlobalHotKey {
         )
         guard status == noErr, let ref else {
             print("[Loupe] Couldn't take \(key.displayText) (status \(status)); another app may be using it")
-            return false
+            return
         }
         hotKey = ref
         Self.registry[id] = WeakHotKey(value: self)
-        return true
     }
 
     /// Stop listening and give the shortcut back to other apps
-    public func unregister() {
+    func unregister() {
         if let hotKey { UnregisterEventHotKey(hotKey) }
         hotKey = nil
         Self.registry[id] = nil
     }
 
     /// Hold the shortcut or let it go
-    public func setRegistered(_ registered: Bool) {
+    func setRegistered(_ registered: Bool) {
         if registered { register() } else { unregister() }
     }
 

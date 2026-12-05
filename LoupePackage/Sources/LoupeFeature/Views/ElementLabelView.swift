@@ -130,11 +130,8 @@ public final class ElementLabelWindowController {
     private var window: NSWindow?
     private var hostingView: NSHostingView<ElementLabelView>?
 
-    /// Just above the overlay over an app's window
-    public static let defaultLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.floatingWindow)) + 1)
-
-    /// The label's window level. Raised while a menu is open, so the label shows over the menu.
-    public var level = ElementLabelWindowController.defaultLevel {
+    /// The label's window level, one above the overlay's (which rises above any open menu)
+    var level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1) {
         didSet { window?.level = level }
     }
 
@@ -146,9 +143,7 @@ public final class ElementLabelWindowController {
     ///   - highlightFrame: The element's frame in screen coordinates (AppKit coordinate system)
     ///   - namingStyle: The naming style to use for display
     ///   - hint: A second line saying how to add a note, where clicking won't
-    ///   - besideElement: Put the label to the side of the element instead of above it. For
-    ///     menu items, where a label above or below would cover the neighbouring items.
-    public func show(for element: AXElementInfo, highlightFrame: CGRect, namingStyle: NamingStyle = .humanized, hint: String? = nil, besideElement: Bool = false) {
+    public func show(for element: AXElementInfo, highlightFrame: CGRect, namingStyle: NamingStyle = .humanized, hint: String? = nil) {
         let labelView = ElementLabelView(
             role: element.role,
             title: element.title,
@@ -178,7 +173,8 @@ public final class ElementLabelWindowController {
         )
 
         let adjustedOrigin: NSPoint
-        if besideElement {
+        // A label above or below a menu item would cover the items next to it
+        if element.role == "AXMenuItem" {
             adjustedOrigin = Self.originBeside(highlightFrame, size: labelSize)
         } else {
             // Position above the highlight, centered horizontally
@@ -237,9 +233,9 @@ public final class ElementLabelWindowController {
     /// Beside an element, lined up with it: on the left, or on the right when the left side is
     /// off screen. Menus open near the right of the screen, so the left usually has room.
     /// - Parameter elementFrame: In AppKit screen coordinates (bottom-left origin)
-    static func originBeside(_ elementFrame: CGRect, size: NSSize, gap: CGFloat = 10) -> NSPoint {
-        let center = NSPoint(x: elementFrame.midX, y: elementFrame.midY)
-        let visible = (NSScreen.screen(containing: center) ?? NSScreen.primaryScreen)?.visibleFrame
+    static func originBeside(_ elementFrame: CGRect, size: NSSize) -> NSPoint {
+        let gap: CGFloat = 10
+        let visible = (NSScreen.screen(containing: elementFrame) ?? NSScreen.primaryScreen)?.visibleFrame
         var x = elementFrame.minX - gap - size.width
         if let visible, x < visible.minX + 4 {
             x = elementFrame.maxX + gap

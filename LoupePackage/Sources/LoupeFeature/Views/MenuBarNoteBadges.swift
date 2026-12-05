@@ -15,7 +15,7 @@ final class MenuBarNoteBadgesController {
         var allFinished: Bool
     }
 
-    private var windows: [NSWindow] = []
+    private var windows: [(window: NSWindow, view: NSHostingView<MenuBarNoteCountView>)] = []
     private var shown: [Badge] = []
 
     static let badgeHeight: CGFloat = 16
@@ -26,18 +26,17 @@ final class MenuBarNoteBadgesController {
         shown = badges
 
         while windows.count > badges.count {
-            windows.removeLast().orderOut(nil)
+            windows.removeLast().window.orderOut(nil)
         }
         for (index, badge) in badges.enumerated() {
-            let window: NSWindow
-            if index < windows.count {
-                window = windows[index]
-            } else {
-                window = Self.makeWindow()
-                windows.append(window)
+            let content = MenuBarNoteCountView(count: badge.count, allFinished: badge.allFinished)
+            if index == windows.count {
+                windows.append(Self.makeWindow(showing: content))
+            } else if windows[index].view.rootView != content {
+                // Only a new count or color needs new content; a moved icon just moves the window
+                windows[index].view.rootView = content
             }
-            let hosting = NSHostingView(rootView: MenuBarNoteCountView(count: badge.count, allFinished: badge.allFinished))
-            window.contentView = hosting
+            let (window, hosting) = windows[index]
             let width = max(Self.badgeHeight, hosting.fittingSize.width)
             guard let frame = Self.screenFrame(forBadgeOn: badge.iconFrame, width: width) else {
                 window.orderOut(nil)
@@ -55,19 +54,15 @@ final class MenuBarNoteBadgesController {
 
     /// Where a badge sits: over the top-right corner of its icon, in AppKit screen coordinates
     static func screenFrame(forBadgeOn iconFrame: CGRect, width: CGFloat) -> CGRect? {
-        let primaryHeight = NSScreen.primaryScreenHeight
-        guard primaryHeight > 0 else { return nil }
-        let centerX = iconFrame.maxX - 4
-        let top = max(0, iconFrame.minY)
-        return CGRect(
-            x: centerX - width / 2,
-            y: primaryHeight - top - badgeHeight,
+        NSScreen.appKitFrame(fromAX: CGRect(
+            x: iconFrame.maxX - 4 - width / 2,
+            y: max(0, iconFrame.minY),
             width: width,
             height: badgeHeight
-        )
+        ))
     }
 
-    private static func makeWindow() -> NSWindow {
+    private static func makeWindow(showing content: MenuBarNoteCountView) -> (window: NSWindow, view: NSHostingView<MenuBarNoteCountView>) {
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: badgeHeight, height: badgeHeight),
             styleMask: [.borderless],
@@ -81,12 +76,14 @@ final class MenuBarNoteBadgesController {
         // Just above the menu bar's icons, below any menu that opens
         window.level = NSWindow.Level(rawValue: NSWindow.Level.statusBar.rawValue + 1)
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle, .fullScreenAuxiliary]
-        return window
+        let view = NSHostingView(rootView: content)
+        window.contentView = view
+        return (window, view)
     }
 }
 
 /// The count shown on a menu bar icon
-struct MenuBarNoteCountView: View {
+struct MenuBarNoteCountView: View, Equatable {
     let count: Int
     let allFinished: Bool
 

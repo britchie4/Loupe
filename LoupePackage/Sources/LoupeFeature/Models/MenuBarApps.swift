@@ -65,16 +65,17 @@ enum MenuSurfaceFinder {
 
     /// The app's open menus and dropdowns right now
     static func current(pid: pid_t, isMenuBarOnly: Bool) -> MenuSurface? {
-        surface(in: onScreenWindows(), pid: pid, isMenuBarOnly: isMenuBarOnly)
+        surface(in: onScreenWindows(of: pid), pid: pid, isMenuBarOnly: isMenuBarOnly)
     }
 
-    /// Every on-screen window, from the window server
-    static func onScreenWindows() -> [WindowInfo] {
+    /// The app's on-screen windows, from the window server. Other apps' windows are skipped
+    /// before their bounds are read, since this runs several times a second.
+    static func onScreenWindows(of ownerPID: pid_t) -> [WindowInfo] {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
             return []
         }
         return list.compactMap { info in
-            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+            guard let pid = info[kCGWindowOwnerPID as String] as? pid_t, pid == ownerPID,
                   let layer = info[kCGWindowLayer as String] as? Int,
                   let boundsInfo = info[kCGWindowBounds as String] as? NSDictionary,
                   let bounds = CGRect(dictionaryRepresentation: boundsInfo) else { return nil }
@@ -106,27 +107,27 @@ enum MenuBarNoteGrouping {
     /// The name of the menu bar item a note's menu hangs from, if the note is in a menu
     static func menuBarItemName(for note: Annotation) -> String? {
         guard let item = note.hierarchyPath.last(where: { $0.role == "AXMenuBarItem" }) else { return nil }
-        return [item.title, item.description].compactMap { $0 }.first { !$0.isEmpty }
+        return ElementKind.accessibleName(title: item.title, description: item.description)
+    }
+
+    /// Which of the app's menu bar icons a note's menu opens from. A note from a menu bar item
+    /// that isn't one of the icons (an app's own File or Edit menu) has none. A menu-bar-only
+    /// app's panel notes, which don't name an icon, go on its first icon.
+    static func iconIndex(for note: Annotation, icons: [MenuBarItemIcon], appIsMenuBarOnly: Bool) -> Int? {
+        guard !icons.isEmpty else { return nil }
+        let named = menuBarItemName(for: note).flatMap { name in icons.firstIndex { $0.name == name } }
+        return named ?? (appIsMenuBarOnly ? 0 : nil)
     }
 
     /// How many notes to show on each icon, by the icon's position in `icons`
     /// - Parameters:
     ///   - notes: The app's notes that are inside its menus and dropdowns
     ///   - icons: The app's menu bar icons, in the order the menu bar reports them
-    /// - Returns: Counts by icon index. Notes from a menu bar item that isn't one of the icons
-    ///   (an app's own File or Edit menu) aren't counted. A menu-bar-only app's panel notes,
-    ///   which don't name an icon, go on its first icon.
+    /// - Returns: Counts by icon index (see `iconIndex(for:icons:appIsMenuBarOnly:)`)
     static func counts(for notes: [Annotation], icons: [MenuBarItemIcon], appIsMenuBarOnly: Bool) -> [Int: (open: Int, total: Int)] {
-        guard !icons.isEmpty else { return [:] }
         var counts: [Int: (open: Int, total: Int)] = [:]
         for note in notes {
-            let index: Int?
-            if let name = menuBarItemName(for: note) {
-                index = icons.firstIndex { $0.name == name } ?? (appIsMenuBarOnly ? 0 : nil)
-            } else {
-                index = appIsMenuBarOnly ? 0 : nil
-            }
-            guard let index else { continue }
+            guard let index = iconIndex(for: note, icons: icons, appIsMenuBarOnly: appIsMenuBarOnly) else { continue }
             var count = counts[index] ?? (0, 0)
             count.total += 1
             if note.status.isOpen { count.open += 1 }
@@ -140,8 +141,10 @@ enum MenuBarNoteGrouping {
         guard let extras = AXRead.element(app, "AXExtrasMenuBar") else { return [] }
         return AXRead.children(of: extras).compactMap { item in
             guard let frame = AXRead.frame(item), !frame.isEmpty else { return nil }
-            let name = [AXRead.string(item, kAXTitleAttribute), AXRead.string(item, kAXDescriptionAttribute)]
-                .compactMap { $0 }.first { !$0.isEmpty }
+            let name = ElementKind.accessibleName(
+                title: AXRead.string(item, kAXTitleAttribute),
+                description: AXRead.string(item, kAXDescriptionAttribute)
+            )
             return MenuBarItemIcon(name: name, frame: frame)
         }
     }

@@ -16,8 +16,8 @@ public final class AccessibilityInspector {
     // MARK: - Private State
 
     private var targetAppElement: AXUIElement?
-    /// The same app, for reading its menu bar icons with a short wait, so a busy app can't stall Loupe
-    private var targetMenuBarElement: AXUIElement?
+    /// The same app, for reading its menu bar icons off the main thread with a short wait
+    private(set) var targetMenuBarElement: AXUIElement?
 
     // MARK: - Initialization
 
@@ -67,9 +67,7 @@ public final class AccessibilityInspector {
     /// Set the target application to inspect
     public func setTargetApp(_ app: TargetApp) {
         targetAppElement = AXUIElementCreateApplication(app.id)
-        let menuBarElement = AXUIElementCreateApplication(app.id)
-        AXUIElementSetMessagingTimeout(menuBarElement, 0.25)
-        targetMenuBarElement = menuBarElement
+        targetMenuBarElement = NoteLocator.makeAppElement(pid: app.id, timeout: 0.25)
         currentElement = nil
     }
 
@@ -78,17 +76,6 @@ public final class AccessibilityInspector {
         targetAppElement = nil
         targetMenuBarElement = nil
         currentElement = nil
-    }
-
-    /// The selected app, for reading its menu bar off the main thread (short waits only)
-    func targetMenuBarElementForReading() -> AXUIElement? {
-        targetMenuBarElement
-    }
-
-    /// The selected app's icons in the menu bar, if it has any. Reads only.
-    func targetMenuBarIcons() -> [MenuBarItemIcon] {
-        guard let targetMenuBarElement else { return [] }
-        return MenuBarNoteGrouping.icons(of: targetMenuBarElement)
     }
 
     // MARK: - Element Inspection

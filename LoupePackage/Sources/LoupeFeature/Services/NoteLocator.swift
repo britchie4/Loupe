@@ -120,9 +120,11 @@ public final class NoteLocator {
     /// Notes Loupe follows. Menus and menu bar items only exist while open,
     /// so their badges stay where they were made.
     nonisolated static func isTrackable(_ note: Annotation) -> Bool {
-        let menuRoles: Set<String> = ["AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"]
-        return !menuRoles.contains(note.elementRole) && !note.hierarchyPath.contains { menuRoles.contains($0.role) }
+        !menuRoles.contains(note.elementRole) && !note.hierarchyPath.contains { menuRoles.contains($0.role) }
     }
+
+    /// Roles that only exist while a menu is open
+    private nonisolated static let menuRoles: Set<String> = ["AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"]
 
     // MARK: Checking
 
@@ -177,9 +179,10 @@ public final class NoteLocator {
         )
     }
 
-    private static func makeAppElement(pid: pid_t) -> AXUIElement {
+    /// An app's accessibility element that gives up waiting on a busy app after `timeout`
+    static func makeAppElement(pid: pid_t, timeout: Float = messagingTimeout) -> AXUIElement {
         let element = AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(element, messagingTimeout)
+        AXUIElementSetMessagingTimeout(element, timeout)
         return element
     }
 }

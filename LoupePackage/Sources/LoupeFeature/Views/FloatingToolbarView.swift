@@ -206,8 +206,11 @@ public struct FloatingToolbarView: View {
             .frame(width: 34, height: 30)
             .frame(width: Self.iconGlassSize, height: Self.iconGlassSize)
             .contentShape(Circle())
-            .help("Click or press \(GlobalHotKey.Key.toggleInspection.displayText) to open. Drag to move.")
+            .help(Self.openHelp)
     }
+
+    /// The collapsed icon's tooltip
+    static let openHelp = "Click or press \(GlobalHotKey.Key.toggleInspection.displayText) to open. Drag to move."
 
     /// Expanded state: Single unified glass effect spanning entire toolbar
     @available(macOS 26.0, *)
@@ -303,7 +306,7 @@ public struct FloatingToolbarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .contentShape(RoundedRectangle(cornerRadius: 14))
         .animation(.smooth(duration: 0.4), value: isExpanded)
-        .help(isExpanded ? "" : "Click or press \(GlobalHotKey.Key.toggleInspection.displayText) to open. Drag to move.")
+        .help(isExpanded ? "" : Self.openHelp)
         // Clicks and drags on the collapsed icon are handled by the window
         // (FloatingToolbarWindowController.handleIconMouse)
         .contextMenu {

@@ -83,7 +83,7 @@ public final class AppCoordinator {
     private var recentAppIDs: [pid_t] = []
 
     /// ⌃⌘L: starts or stops inspecting, from any app. Held while Loupe runs.
-    public let inspectionShortcut = GlobalHotKey(.toggleInspection)
+    private let inspectionShortcut = GlobalHotKey(.toggleInspection)
 
     // MARK: - Initialization
 
@@ -198,10 +198,13 @@ public final class AppCoordinator {
             floatingToolbar.isExpanded = false
             return
         }
-        if let frontmost = NSWorkspace.shared.frontmostApplication,
-           frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            inspector.refreshRunningApps()
-            if let app = inspector.runningApps.first(where: { $0.id == frontmost.processIdentifier }), selectedApp != app {
+        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           pid != ProcessInfo.processInfo.processIdentifier {
+            // The list is usually current; refresh only for an app that opened since
+            if !inspector.runningApps.contains(where: { $0.id == pid }) {
+                inspector.refreshRunningApps()
+            }
+            if let app = inspector.runningApps.first(where: { $0.id == pid }), selectedApp != app {
                 selectedApp = app
             }
         }
