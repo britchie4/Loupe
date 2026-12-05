@@ -56,12 +56,73 @@ public struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            ShortcutSettingsSection()
+
             Divider()
 
             AgentLinkSettingsSection(settings: settings)
         }
         .padding(16)
         .frame(width: 300)
+    }
+}
+
+// MARK: - Shortcut
+
+/// Shows Loupe's keyboard shortcuts and when each one works
+struct ShortcutSettingsSection: View {
+    static let toggleTitle = "Start or stop inspecting"
+    static let noteInMenuTitle = "Add a note in a menu"
+    static let explanation = "\(GlobalHotKey.Key.toggleInspection.displayText) works from any app and inspects the app you're in. In menus and menu bar dropdowns, a click chooses the item, so point at it and press the spacebar instead."
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Keyboard Shortcuts")
+                .font(.subheadline)
+                .fontWeight(.medium)
+                .foregroundStyle(.primary)
+
+            row(Self.toggleTitle, key: .toggleInspection)
+            row(Self.noteInMenuTitle, key: .noteInMenu)
+
+            Text(Self.explanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func row(_ title: String, key: GlobalHotKey.Key) -> some View {
+        HStack {
+            Text(title)
+                .font(.caption)
+                .foregroundStyle(.primary)
+            Spacer()
+            KeyCapView(text: key.displayText)
+                .accessibilityLabel(key.accessibilityText)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A keyboard shortcut drawn like the keys on a Mac keyboard
+struct KeyCapView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color.primary.opacity(0.08))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.15), lineWidth: 0.5)
+            )
     }
 }
 

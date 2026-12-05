@@ -1,0 +1,121 @@
+import AppKit
+import Carbon.HIToolbox
+
+/// Marks Loupe's hot keys among the app's Carbon events ("LOUP")
+private let hotKeySignature: OSType = 0x4C_4F_55_50
+
+/// A system-wide keyboard shortcut. Hot keys reach Loupe whichever app is in front, even while
+/// another app's menu is open, and that app never sees the key press. So Loupe holds each one
+/// only for as long as it needs it.
+@MainActor
+public final class GlobalHotKey {
+    /// A key and its modifiers, and how Loupe writes them
+    public struct Key: Sendable {
+        let keyCode: UInt32
+        let modifiers: UInt32
+        /// How the shortcut is written in Loupe's interface
+        public let displayText: String
+        /// Spoken form, for VoiceOver
+        public let accessibilityText: String
+
+        /// ⌃⌥⌘L: start or stop inspecting, from any app. Held the whole time Loupe runs, so
+        /// it avoids ⌥⌘L, which Finder and Safari use for Downloads.
+        public static let toggleInspection = Key(
+            keyCode: UInt32(kVK_ANSI_L),
+            modifiers: UInt32(controlKey | optionKey | cmdKey),
+            displayText: "⌃⌥⌘L",
+            accessibilityText: "Control Option Command L"
+        )
+
+        /// Space: add a note to the menu item under the pointer. In a menu a click chooses the
+        /// item, so Loupe holds Space only while a menu is open under its highlight, and lets
+        /// it go the moment the menu closes or a note window opens (so spaces type normally).
+        public static let noteInMenu = Key(
+            keyCode: UInt32(kVK_Space),
+            modifiers: 0,
+            displayText: "Space",
+            accessibilityText: "Space"
+        )
+    }
+
+    public let key: Key
+
+    /// Called when the person presses the shortcut
+    public var onPress: (() -> Void)?
+
+    /// Whether Loupe holds the shortcut right now
+    public var isRegistered: Bool { hotKey != nil }
+
+    private var hotKey: EventHotKeyRef?
+    private let id: UInt32
+
+    public init(_ key: Key) {
+        self.key = key
+        id = Self.nextID
+        Self.nextID += 1
+    }
+
+    /// Start listening. Does nothing if Loupe already holds it.
+    /// - Returns: false when another app has already taken the shortcut
+    @discardableResult
+    public func register() -> Bool {
+        guard hotKey == nil else { return true }
+        Self.installHandlerIfNeeded()
+        var ref: EventHotKeyRef?
+        let status = RegisterEventHotKey(
+            key.keyCode,
+            key.modifiers,
+            EventHotKeyID(signature: hotKeySignature, id: id),
+            GetApplicationEventTarget(),
+            0,
+            &ref
+        )
+        guard status == noErr, let ref else {
+            print("[Loupe] Couldn't take \(key.displayText) (status \(status)); another app may be using it")
+            return false
+        }
+        hotKey = ref
+        Self.registry[id] = WeakHotKey(value: self)
+        return true
+    }
+
+    /// Stop listening and give the shortcut back to other apps
+    public func unregister() {
+        if let hotKey { UnregisterEventHotKey(hotKey) }
+        hotKey = nil
+        Self.registry[id] = nil
+    }
+
+    /// Hold the shortcut or let it go
+    public func setRegistered(_ registered: Bool) {
+        if registered { register() } else { unregister() }
+    }
+
+    // MARK: Dispatch
+
+    private struct WeakHotKey {
+        weak var value: GlobalHotKey?
+    }
+
+    private static var nextID: UInt32 = 1
+    /// Registered hot keys by id. One Carbon handler serves them all.
+    private static var registry: [UInt32: WeakHotKey] = [:]
+    private static var isHandlerInstalled = false
+
+    private static func installHandlerIfNeeded() {
+        guard !isHandlerInstalled else { return }
+        isHandlerInstalled = true
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+            guard let event else { return OSStatus(eventNotHandledErr) }
+            var hotKeyID = EventHotKeyID()
+            GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                              nil, MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
+            guard hotKeyID.signature == hotKeySignature else { return OSStatus(eventNotHandledErr) }
+            let id = hotKeyID.id
+            // Carbon delivers hot keys on the main thread
+            MainActor.assumeIsolated { GlobalHotKey.registry[id]?.value?.onPress?() }
+            return noErr
+        }, 1, &spec, nil, nil)
+    }
+}

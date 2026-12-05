@@ -206,7 +206,7 @@ public struct FloatingToolbarView: View {
             .frame(width: 34, height: 30)
             .frame(width: Self.iconGlassSize, height: Self.iconGlassSize)
             .contentShape(Circle())
-            .help("Click to open. Drag to move.")
+            .help("Click or press \(GlobalHotKey.Key.toggleInspection.displayText) to open. Drag to move.")
     }
 
     /// Expanded state: Single unified glass effect spanning entire toolbar
@@ -303,7 +303,7 @@ public struct FloatingToolbarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .contentShape(RoundedRectangle(cornerRadius: 14))
         .animation(.smooth(duration: 0.4), value: isExpanded)
-        .help(isExpanded ? "" : "Click to open. Drag to move.")
+        .help(isExpanded ? "" : "Click or press \(GlobalHotKey.Key.toggleInspection.displayText) to open. Drag to move.")
         // Clicks and drags on the collapsed icon are handled by the window
         // (FloatingToolbarWindowController.handleIconMouse)
         .contextMenu {

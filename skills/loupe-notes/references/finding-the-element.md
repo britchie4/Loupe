@@ -21,6 +21,7 @@ Work through these in order.
    - `AXButton`: a SwiftUI `Button`, a `Toggle` with a button style, a `Menu`, an `NSButton`, or a toolbar item.
    - `AXStaticText`: a SwiftUI `Text` or `Label`, or an `NSTextField` used as a label.
    - `AXImage`: often `Image(systemName:)`, with the symbol name in `identifier`.
+   - `AXMenuItem`: an item in a menu. Look for a SwiftUI `Button` inside a `Menu`, `MenuBarExtra` or `CommandMenu`, or an `NSMenuItem`. If the location starts at a menu bar item, the note is in a menu bar app's dropdown, so start from its `MenuBarExtra` or `NSStatusItem`.
    - In apps built on web technology (Electron, Tauri, web views), search the front-end code (HTML, JSX, templates) for the visible text and for `aria-label`.
 5. **Ask the live app.** `find_elements` with part of the label, or `inspect_element` with the note's number, shows what is on screen now. This helps when the note is old and the screen has changed since.
 6. **Check whether it's in this project at all.** Some elements are drawn by macOS (window buttons, standard menus, open and save panels) or come from another process or a web page. Say so in a reply and suggest what could change instead.

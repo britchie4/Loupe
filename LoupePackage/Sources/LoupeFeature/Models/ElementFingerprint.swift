@@ -90,9 +90,24 @@ public struct ElementFingerprint: Equatable, Sendable {
     /// The identifier, unless it's empty or one the system generated
     static func stableIdentifier(_ identifier: String?) -> String? {
         guard let trimmed = identifier?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty, !trimmed.hasPrefix("_"), UUID(uuidString: trimmed) == nil else {
+              !trimmed.isEmpty, !trimmed.hasPrefix("_"), UUID(uuidString: trimmed) == nil,
+              !isActionName(trimmed) else {
             return nil
         }
         return trimmed
+    }
+
+    /// Whether an "identifier" is really the name of the action a menu item runs, such as
+    /// `menuAction:` (which SwiftUI gives every menu item) or `terminate:`. macOS reports these
+    /// where a developer's accessibility identifier would go, but no code sets them as one, so
+    /// they'd send an agent searching for an identifier that doesn't exist.
+    static func isActionName(_ identifier: String) -> Bool {
+        identifier.range(of: #"^[A-Za-z_][A-Za-z0-9_]*:([A-Za-z_][A-Za-z0-9_]*:)*$"#, options: .regularExpression) != nil
+    }
+
+    /// The identifier as Loupe records it: action names left out
+    static func developerIdentifier(_ identifier: String?) -> String? {
+        guard let identifier, !isActionName(identifier.trimmingCharacters(in: .whitespacesAndNewlines)) else { return nil }
+        return identifier
     }
 }

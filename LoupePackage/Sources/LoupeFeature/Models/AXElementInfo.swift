@@ -318,12 +318,16 @@ public struct TargetApp: Identifiable, Hashable {
     public let name: String
     public let bundleIdentifier: String?
     public let icon: NSImage?
+    /// The app lives only in the menu bar (no Dock icon). Everything it shows is a menu,
+    /// dropdown or panel that opens from its menu bar icon.
+    public let isMenuBarOnly: Bool
 
-    init(id: pid_t, name: String, bundleIdentifier: String? = nil, icon: NSImage? = nil) {
+    init(id: pid_t, name: String, bundleIdentifier: String? = nil, icon: NSImage? = nil, isMenuBarOnly: Bool = false) {
         self.id = id
         self.name = name
         self.bundleIdentifier = bundleIdentifier
         self.icon = icon
+        self.isMenuBarOnly = isMenuBarOnly
     }
 
     public init(from app: NSRunningApplication) {
@@ -331,6 +335,7 @@ public struct TargetApp: Identifiable, Hashable {
         self.name = app.localizedName ?? "Unknown"
         self.bundleIdentifier = app.bundleIdentifier
         self.icon = app.icon
+        self.isMenuBarOnly = app.activationPolicy == .accessory
     }
 
     public func hash(into hasher: inout Hasher) {

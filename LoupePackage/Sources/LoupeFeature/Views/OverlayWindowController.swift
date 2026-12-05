@@ -58,7 +58,7 @@ public final class OverlayWindowController: NSWindowController {
     public var isInspectionActive = false {
         didSet {
             guard isInspectionActive != oldValue else { return }
-            window?.ignoresMouseEvents = !isInspectionActive
+            applyMouseHandling()
 
             if isInspectionActive {
                 installClickMonitor()
@@ -93,12 +93,8 @@ public final class OverlayWindowController: NSWindowController {
         didSet {
             guard isPopoverActive != oldValue else { return }
             // When popover is active, let mouse events pass through the overlay
-            // to reach the PopoverPanel. Otherwise, respect isInspectionActive.
-            if isPopoverActive {
-                window?.ignoresMouseEvents = true
-            } else {
-                window?.ignoresMouseEvents = !isInspectionActive
-            }
+            // to reach the PopoverPanel
+            applyMouseHandling()
         }
     }
 
@@ -128,6 +124,25 @@ public final class OverlayWindowController: NSWindowController {
 
     /// Container view that wraps NSHostingView (unflipped, for correct popover positioning)
     private var containerView: NSView?
+
+    // MARK: Menus and dropdowns
+
+    /// The menu or dropdown the inspected app has open, if any. While one is open the overlay
+    /// covers it instead of the app's window, sits just above it, and lets every click through
+    /// so the menu keeps working. Space adds the note there, since a click would choose the item.
+    private var menuSurface: MenuSurface?
+    /// Looks for open menus a few times a second
+    private var surfaceTimer: Timer?
+    /// Follows the pointer while a menu is open, since the overlay gets no mouse events then
+    private var pointerTimer: Timer?
+    private var lastPointerLocation: NSPoint?
+    /// Counts the notes inside the app's menus on its menu bar icons while the menus are closed
+    private let menuBarBadges = MenuBarNoteBadgesController()
+    private var lastMenuBarBadgeUpdate = Date.distantPast
+    private var isReadingMenuBarIcons = false
+    /// Space adds a note to the menu item under the pointer. Held only while a menu is open
+    /// and no note window is, so spaces type normally everywhere else.
+    private let menuNoteKey = GlobalHotKey(.noteInMenu)
 
     public init(
         inspector: AccessibilityInspector,
@@ -164,6 +179,14 @@ public final class OverlayWindowController: NSWindowController {
         updateWindowFrame()
         startTracking()
         setupWorkspaceObservers()
+        startSurfaceTracking()
+        menuNoteKey.onPress = { [weak self] in
+            guard self?.captureUnderPointer() == true else {
+                // Nothing of the inspected app under the pointer
+                NSSound.beep()
+                return
+            }
+        }
 
         notesSubscription = annotationStore.$annotations
             .dropFirst()
@@ -172,6 +195,7 @@ public final class OverlayWindowController: NSWindowController {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     self.updateAnnotationBadges()
+                    self.updateMenuBarBadges(force: true)
                     // Keep an open note window in step with changes made by an agent
                     self.popoverController.notesDidChange(self.annotationStore.annotations)
                 }
@@ -389,7 +413,15 @@ public final class OverlayWindowController: NSWindowController {
     }
 
     private func updateWindowFrame() {
-        guard let targetFrame = inspector.getTargetWindowFrame() else { return }
+        // An open menu or dropdown, else the app's window. A menu-bar-only app has no window,
+        // so with its menus closed the overlay steps aside, where it can't catch any clicks.
+        guard let targetFrame = menuSurface?.frame
+                ?? (targetApp.isMenuBarOnly ? nil : inspector.getTargetWindowFrame()) else {
+            if targetApp.isMenuBarOnly, window?.isVisible == true {
+                window?.orderOut(nil)
+            }
+            return
+        }
 
         // Convert from AX coordinate system (origin at top-left of primary screen)
         // to AppKit coordinate system (origin at bottom-left)
@@ -470,10 +502,17 @@ public final class OverlayWindowController: NSWindowController {
     /// Update cached annotation badge positions in local coordinates
     private func updateAnnotationBadges() {
         let currentWindowFrame = inspector.getTargetWindowFrame()
+        // Notes inside menus show only while their menu is open; window notes only while none is
+        let surface = menuSurface
         let placed: [(annotation: Annotation, elementFrame: CGRect, corner: CGPoint)] = annotationStore.annotations.compactMap { annotation in
+            guard MenuBarNoteGrouping.isInDropdown(annotation, appIsMenuBarOnly: targetApp.isMenuBarOnly) == (surface != nil) else {
+                return nil
+            }
             // Where the element is now (it may have moved since the note was made), else where it was
             let elementFrame = noteLocator?.frame(for: annotation, currentWindowFrame: currentWindowFrame)
                 ?? annotation.elementFrame(currentWindowFrame: currentWindowFrame)
+            // Only notes on the menu that's open, not another one that happens to be closed
+            if let surface, !surface.frame.intersects(elementFrame) { return nil }
             guard let localFrame = convertAXFrameToLocal(elementFrame) else { return nil }
 
             // Each badge starts at the top-right corner of its element
@@ -493,7 +532,8 @@ public final class OverlayWindowController: NSWindowController {
                 status: annotation.status,
                 statusLabel: NoteAttention(note: annotation).label,
                 elementFrameAX: elementFrame,
-                isElementMissing: noteLocator?.isMissing(annotation.id) ?? false
+                isElementMissing: noteLocator?.isMissing(annotation.id) ?? false,
+                openHint: surface != nil ? Self.menuOpenHint : Self.clickToOpenHint
             )
         }
         // Keep an open note window's "can't find this element" line in step with its badge
@@ -666,7 +706,15 @@ public final class OverlayWindowController: NSWindowController {
 
             // Show element label near the element (convert AX frame to screen coordinates)
             if let screenFrame = convertAXFrameToScreen(element.frame) {
-                elementLabelController.show(for: element, highlightFrame: screenFrame, namingStyle: settings.namingStyle)
+                elementLabelController.show(
+                    for: element,
+                    highlightFrame: screenFrame,
+                    namingStyle: settings.namingStyle,
+                    // In a menu a click chooses the item, so say how to add a note instead
+                    hint: menuSurface != nil ? Self.menuNoteHint : nil,
+                    // A label above or below a menu item would cover the items next to it
+                    besideElement: element.role == "AXMenuItem"
+                )
             }
         } else {
             overlayState.highlightFrame = nil
@@ -697,9 +745,12 @@ public final class OverlayWindowController: NSWindowController {
     /// Open a saved note to edit it, read replies, or delete it
     private func openNote(id: UUID) {
         guard !isPopoverActive,
-              let badge = overlayState.annotationBadges.first(where: { $0.id == id }),
-              let note = annotationStore.annotations.first(where: { $0.id == id }),
-              let elementScreenFrame = convertAXFrameToScreen(badge.elementFrameAX) else {
+              let note = annotationStore.annotations.first(where: { $0.id == id }) else {
+            return
+        }
+        // A note inside a closed menu has no badge on screen: open it at its menu bar icon
+        let badge = overlayState.annotationBadges.first(where: { $0.id == id })
+        guard let elementScreenFrame = convertAXFrameToScreen(badge?.elementFrameAX ?? frameForNoteWithoutBadge(note)) else {
             return
         }
 
@@ -730,7 +781,7 @@ public final class OverlayWindowController: NSWindowController {
                 self?.isPopoverActive = false
             }
         )
-        popoverController.elementsMissingDidChange(badge.isElementMissing ? [id] : [])
+        popoverController.elementsMissingDidChange(badge?.isElementMissing == true ? [id] : [])
         onNoteOpened?(id)
     }
 
@@ -764,8 +815,13 @@ public final class OverlayWindowController: NSWindowController {
             return
         }
 
-        guard let element = inspector.currentElement,
-              let elementScreenFrame = convertAXFrameToScreen(element.frame) else {
+        guard let element = inspector.currentElement else { return }
+        showNewNote(for: element)
+    }
+
+    /// Open the window for writing a new note on an element
+    private func showNewNote(for element: AXElementInfo) {
+        guard !isPopoverActive, let elementScreenFrame = convertAXFrameToScreen(element.frame) else {
             return
         }
 
@@ -801,6 +857,183 @@ public final class OverlayWindowController: NSWindowController {
         )
     }
 
+    // MARK: - Menus and Dropdowns
+
+    /// What the hover label says in a menu, where a click would choose the item
+    nonisolated static let menuNoteHint = "Press the spacebar to add a note"
+    /// How a badge's note opens: by clicking it, or in a menu by pressing the spacebar over it
+    nonisolated static let clickToOpenHint = "Click to open."
+    nonisolated static let menuOpenHint = "Press the spacebar to open."
+
+    /// Whether the overlay takes the mouse, and whether Loupe holds Space. Clicks pass through
+    /// while a note window is open (so they reach it) and while a menu is open (so the menu
+    /// keeps working); Space adds notes only in the second case.
+    private func applyMouseHandling() {
+        window?.ignoresMouseEvents = !isInspectionActive || isPopoverActive || menuSurface != nil
+        menuNoteKey.setRegistered(isInspectionActive && !isPopoverActive && menuSurface != nil)
+    }
+
+    private func startSurfaceTracking() {
+        let timer = Timer(timeInterval: 1.0 / 15.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.checkMenuSurface() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        surfaceTimer = timer
+    }
+
+    /// See whether the app opened or closed a menu, and follow it
+    private func checkMenuSurface() {
+        let surface = isInspectionActive
+            ? MenuSurfaceFinder.current(pid: targetApp.id, isMenuBarOnly: targetApp.isMenuBarOnly)
+            : nil
+        if surface != menuSurface {
+            let modeChanged = (surface == nil) != (menuSurface == nil)
+            menuSurface = surface
+            if modeChanged {
+                menuModeDidChange()
+            } else {
+                // A submenu opened or closed
+                updateWindowFrame()
+            }
+        } else if menuSurface != nil, window?.isVisible == false {
+            // Hidden when another app came forward, but the menu is still open
+            window?.orderFrontRegardless()
+        }
+        updateMenuBarBadges()
+    }
+
+    /// Move the overlay onto an open menu, or back to the app's window when it closes
+    private func menuModeDidChange() {
+        overlayState.highlightFrame = nil
+        overlayState.hoveredBadgeIndex = nil
+        elementLabelController.hide()
+        lastPointerLocation = nil
+        applyMouseHandling()
+
+        if let surface = menuSurface {
+            // Just above the menu, so the highlight shows on top of it
+            let level = NSWindow.Level(rawValue: max(surface.layer, NSWindow.Level.floating.rawValue) + 1)
+            window?.level = level
+            elementLabelController.level = NSWindow.Level(rawValue: level.rawValue + 1)
+            updateWindowFrame()
+            window?.orderFrontRegardless()
+            startPointerTracking()
+        } else {
+            stopPointerTracking()
+            window?.level = .floating
+            elementLabelController.level = ElementLabelWindowController.defaultLevel
+            updateWindowFrame()
+        }
+        updateAnnotationBadges()
+        updateMenuBarBadges(force: true)
+    }
+
+    private func startPointerTracking() {
+        guard pointerTimer == nil else { return }
+        let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                let location = NSEvent.mouseLocation
+                guard location != self.lastPointerLocation else { return }
+                self.lastPointerLocation = location
+                self.handleMouseMoved(location)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pointerTimer = timer
+    }
+
+    private func stopPointerTracking() {
+        pointerTimer?.invalidate()
+        pointerTimer = nil
+    }
+
+    /// Show how many notes are inside each of the app's menu bar icons. Only while its menus
+    /// are closed: an open menu shows each note on its item instead.
+    private func updateMenuBarBadges(force: Bool = false) {
+        let dropdownNotes = annotationStore.annotations.filter {
+            MenuBarNoteGrouping.isInDropdown($0, appIsMenuBarOnly: targetApp.isMenuBarOnly)
+        }
+        guard isInspectionActive, menuSurface == nil, !dropdownNotes.isEmpty else {
+            menuBarBadges.hide()
+            return
+        }
+        guard !isReadingMenuBarIcons,
+              force || Date().timeIntervalSince(lastMenuBarBadgeUpdate) >= 0.5,
+              let app = inspector.targetMenuBarElementForReading() else { return }
+        lastMenuBarBadgeUpdate = Date()
+        isReadingMenuBarIcons = true
+        let appIsMenuBarOnly = targetApp.isMenuBarOnly
+        let element = UncheckedElement(element: app)
+        // Read the icons off the main thread, so an app paused in the debugger can't stall Loupe
+        Task.detached(priority: .utility) { [weak self] in
+            let icons = MenuBarNoteGrouping.icons(of: element.element)
+            await MainActor.run {
+                guard let self else { return }
+                self.isReadingMenuBarIcons = false
+                guard self.isInspectionActive, self.menuSurface == nil else {
+                    self.menuBarBadges.hide()
+                    return
+                }
+                let notes = self.annotationStore.annotations.filter {
+                    MenuBarNoteGrouping.isInDropdown($0, appIsMenuBarOnly: appIsMenuBarOnly)
+                }
+                let counts = MenuBarNoteGrouping.counts(for: notes, icons: icons, appIsMenuBarOnly: appIsMenuBarOnly)
+                self.menuBarBadges.show(counts.keys.sorted().map { index in
+                    let count = counts[index]!
+                    return MenuBarNoteBadgesController.Badge(
+                        iconFrame: icons[index].frame,
+                        count: count.open > 0 ? count.open : count.total,
+                        allFinished: count.open == 0
+                    )
+                })
+            }
+        }
+    }
+
+    /// Where to open a note whose badge isn't on screen: its menu bar icon when its menu is
+    /// closed, else where its element was when the note was made. AX coordinates.
+    private func frameForNoteWithoutBadge(_ note: Annotation) -> CGRect {
+        if MenuBarNoteGrouping.isInDropdown(note, appIsMenuBarOnly: targetApp.isMenuBarOnly), menuSurface == nil {
+            let icons = inspector.targetMenuBarIcons()
+            let counts = MenuBarNoteGrouping.counts(for: [note], icons: icons, appIsMenuBarOnly: targetApp.isMenuBarOnly)
+            if let index = counts.keys.first {
+                return icons[index].frame
+            }
+        }
+        return note.elementFrame
+    }
+
+    /// Add a note to whatever is under the pointer, or open the note whose badge is there.
+    /// This is what Space does in a menu, where a click would choose the item.
+    /// - Returns: false when nothing of the inspected app is under the pointer
+    @discardableResult
+    public func captureUnderPointer() -> Bool {
+        guard isInspectionActive, !isPopoverActive, let window, window.isVisible else { return false }
+        let location = NSEvent.mouseLocation
+        // Read what's under the pointer now, not at the last mouse move
+        handleMouseMoved(location)
+        guard window.frame.contains(location),
+              !isLocationInExclusionZone(location),
+              isTargetAppWindowFrontmostAt(location) else { return false }
+
+        // Keep what's under the pointer now: the menu closes as Loupe comes forward
+        let badgeID = overlayState.hoveredBadgeIndex.map { overlayState.annotationBadges[$0].id }
+        let element = overlayState.highlightFrame != nil ? inspector.currentElement : nil
+        guard badgeID != nil || element != nil else { return false }
+
+        NSApp.activate()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let badgeID {
+                self.openNote(id: badgeID)
+            } else if let element {
+                self.showNewNote(for: element)
+            }
+        }
+        return true
+    }
+
     // MARK: - Lifecycle
 
     public override func close() {
@@ -818,6 +1051,13 @@ public final class OverlayWindowController: NSWindowController {
             displayLink = nil
         }
         displayLinkContext = nil
+
+        // Stop watching for menus, and take the menu bar counts down
+        surfaceTimer?.invalidate()
+        surfaceTimer = nil
+        stopPointerTracking()
+        menuBarBadges.hide()
+        menuNoteKey.unregister()
 
         // Hide element label
         elementLabelController.hide()
@@ -1051,7 +1291,7 @@ private struct BadgeTooltipView: View {
             }
 
             // Status and open hint
-            Text("\(badge.statusLabel). Click to open.")
+            Text("\(badge.statusLabel). \(badge.openHint)")
                 .font(.system(size: 11))
                 .foregroundStyle(.tertiary)
                 .padding(.top, 2)
@@ -1178,6 +1418,8 @@ struct AnnotationBadge {
     let elementFrameAX: CGRect
     /// Loupe can't find the element anymore, so the badge marks where it was last seen
     var isElementMissing = false
+    /// How to open the note: a click, or in a menu (where a click chooses the item) the spacebar
+    var openHint = OverlayWindowController.clickToOpenHint
 
     /// The hit test rect for this badge (used for hover detection)
     var hitTestRect: CGRect {

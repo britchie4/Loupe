@@ -12,7 +12,7 @@ struct ToolbarTipView: View {
                 Text("Your Loupe Toolbar")
                     .font(.system(size: 13, weight: .semibold))
 
-                Text("Loupe lives here as a floating toolbar. Click the icon to start inspecting any app.")
+                Text("Loupe lives here as a floating toolbar. Click the icon to start inspecting any app, or press \(GlobalHotKey.Key.toggleInspection.displayText) in the app you're using.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
