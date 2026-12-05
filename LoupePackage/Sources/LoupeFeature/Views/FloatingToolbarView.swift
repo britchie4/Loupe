@@ -169,9 +169,11 @@ public struct FloatingToolbarView: View {
             .regular.interactive(!isExpanded),
             in: RoundedRectangle(cornerRadius: isExpanded ? 14 : Self.iconGlassSize / 2, style: .continuous)
         )
-        // Collapsed, the circle sits 6 points in from the top and 10 from the right,
-        // giving the 58 x 50 footprint the window expects
-        .padding(.top, isExpanded ? 0 : 6)
+        // Collapsed, the circle sits 3 points in from the top and bottom and 10 from the right,
+        // giving the 58 x 50 footprint the window expects. The glass draws its edge a little
+        // outside the circle, so it needs room on every side or the window clips it.
+        .padding(.top, isExpanded ? 0 : 3)
+        .padding(.bottom, isExpanded ? 0 : 3)
         .padding(.trailing, isExpanded ? 0 : 10)
         .padding(.leading, isExpanded ? 0 : 4)
         .animation(.bouncy, value: isExpanded)
@@ -206,8 +208,11 @@ public struct FloatingToolbarView: View {
             .frame(width: 34, height: 30)
             .frame(width: Self.iconGlassSize, height: Self.iconGlassSize)
             .contentShape(Circle())
-            .help("Click to open. Drag to move.")
+            .help(Self.openHelp)
     }
+
+    /// The collapsed icon's tooltip
+    static let openHelp = "Click or press \(GlobalHotKey.Key.toggleInspection.displayText) to open. Drag to move."
 
     /// Expanded state: Single unified glass effect spanning entire toolbar
     @available(macOS 26.0, *)
@@ -303,7 +308,7 @@ public struct FloatingToolbarView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
         .contentShape(RoundedRectangle(cornerRadius: 14))
         .animation(.smooth(duration: 0.4), value: isExpanded)
-        .help(isExpanded ? "" : "Click to open. Drag to move.")
+        .help(isExpanded ? "" : Self.openHelp)
         // Clicks and drags on the collapsed icon are handled by the window
         // (FloatingToolbarWindowController.handleIconMouse)
         .contextMenu {

@@ -318,12 +318,16 @@ public struct TargetApp: Identifiable, Hashable {
     public let name: String
     public let bundleIdentifier: String?
     public let icon: NSImage?
+    /// The app lives only in the menu bar (no Dock icon). Everything it shows is a menu,
+    /// dropdown or panel that opens from its menu bar icon.
+    public let isMenuBarOnly: Bool
 
-    init(id: pid_t, name: String, bundleIdentifier: String? = nil, icon: NSImage? = nil) {
+    init(id: pid_t, name: String, bundleIdentifier: String? = nil, icon: NSImage? = nil, isMenuBarOnly: Bool = false) {
         self.id = id
         self.name = name
         self.bundleIdentifier = bundleIdentifier
         self.icon = icon
+        self.isMenuBarOnly = isMenuBarOnly
     }
 
     public init(from app: NSRunningApplication) {
@@ -331,10 +335,17 @@ public struct TargetApp: Identifiable, Hashable {
         self.name = app.localizedName ?? "Unknown"
         self.bundleIdentifier = app.bundleIdentifier
         self.icon = app.icon
+        self.isMenuBarOnly = app.activationPolicy == .accessory
     }
 
     public func hash(into hasher: inout Hasher) {
         hasher.combine(id)
+    }
+
+    /// Whether the app lives only in the menu bar right now. Apps can switch while they run,
+    /// for example showing a Dock icon while their Settings window is open.
+    public var isMenuBarOnlyNow: Bool {
+        NSRunningApplication(processIdentifier: id).map { $0.activationPolicy == .accessory } ?? isMenuBarOnly
     }
 
     public static func == (lhs: TargetApp, rhs: TargetApp) -> Bool {

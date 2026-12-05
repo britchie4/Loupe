@@ -16,6 +16,8 @@ public final class AccessibilityInspector {
     // MARK: - Private State
 
     private var targetAppElement: AXUIElement?
+    /// The same app, for reading its menu bar icons off the main thread with a short wait
+    private(set) var targetMenuBarElement: AXUIElement?
 
     // MARK: - Initialization
 
@@ -47,11 +49,17 @@ public final class AccessibilityInspector {
 
     // MARK: - App Management
 
-    /// Refresh the list of running applications
+    /// Refresh the list of running applications: apps with a Dock icon, and apps that live
+    /// only in the menu bar (except Apple's own helpers)
     public func refreshRunningApps() {
+        let ownPID = ProcessInfo.processInfo.processIdentifier
         runningApps = NSWorkspace.shared.runningApplications
-            .filter { $0.activationPolicy == .regular }
-            .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+            .filter { $0.processIdentifier != ownPID }
+            .filter { app in
+                app.activationPolicy == .regular
+                    || (app.activationPolicy == .accessory
+                        && MenuBarAppFilter.isCandidate(bundleIdentifier: app.bundleIdentifier, bundleURL: app.bundleURL))
+            }
             .map { TargetApp(from: $0) }
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
     }
@@ -59,12 +67,14 @@ public final class AccessibilityInspector {
     /// Set the target application to inspect
     public func setTargetApp(_ app: TargetApp) {
         targetAppElement = AXUIElementCreateApplication(app.id)
+        targetMenuBarElement = NoteLocator.makeAppElement(pid: app.id, timeout: 0.25)
         currentElement = nil
     }
 
     /// Clear the target application
     public func clearTargetApp() {
         targetAppElement = nil
+        targetMenuBarElement = nil
         currentElement = nil
     }
 
@@ -102,7 +112,7 @@ public final class AccessibilityInspector {
         guard let role = role else { return nil }
 
         let subrole = getStringAttribute(element, kAXSubroleAttribute as CFString)
-        let identifier = getStringAttribute(element, kAXIdentifierAttribute as CFString)
+        let identifier = developerIdentifier(of: element)
         let title = getStringAttribute(element, kAXTitleAttribute as CFString)
         let value = getStringAttribute(element, kAXValueAttribute as CFString)
         let frame = getFrameAttribute(element)
@@ -185,6 +195,12 @@ public final class AccessibilityInspector {
         return nil
     }
 
+    /// The element's accessibility identifier, leaving out action names such as `menuAction:`
+    /// that macOS reports for menu items in its place
+    private func developerIdentifier(of element: AXUIElement) -> String? {
+        ElementFingerprint.developerIdentifier(getStringAttribute(element, kAXIdentifierAttribute as CFString))
+    }
+
     private func getBoolAttribute(_ element: AXUIElement, _ attribute: CFString) -> Bool? {
         var value: CFTypeRef?
         let result = AXUIElementCopyAttributeValue(element, attribute, &value)
@@ -250,7 +266,7 @@ public final class AccessibilityInspector {
         while let el = current {
             if let role = getStringAttribute(el, kAXRoleAttribute as CFString) {
                 let subrole = getStringAttribute(el, kAXSubroleAttribute as CFString)
-                let identifier = getStringAttribute(el, kAXIdentifierAttribute as CFString)
+                let identifier = developerIdentifier(of: el)
                 let title = getStringAttribute(el, kAXTitleAttribute as CFString)
                 let description = getStringAttribute(el, kAXDescriptionAttribute as CFString)
                 let node = HierarchyNode(role: role, subrole: subrole, identifier: identifier, title: title, description: description)
@@ -342,7 +358,7 @@ public final class AccessibilityInspector {
             return nil
         }
 
-        let identifier = getStringAttribute(element, kAXIdentifierAttribute as CFString)
+        let identifier = developerIdentifier(of: element)
         // SwiftUI controls have no title; their text is the accessibility description
         let title = ElementKind.accessibleName(
             title: getStringAttribute(element, kAXTitleAttribute as CFString),
@@ -554,9 +570,11 @@ public final class AccessibilityInspector {
 
             if depth > 0, let elementRole = getStringAttribute(element, kAXRoleAttribute as CFString),
                role == nil || elementRole == role {
-                let haystack = [
-                    kAXTitleAttribute, kAXIdentifierAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXValueAttribute,
-                ].compactMap { getStringAttribute(element, $0 as CFString)?.lowercased() }
+                // The identifier without action names like `menuAction:`, which every SwiftUI
+                // menu item reports and would match any search for "menu" or "action"
+                let haystack = ([developerIdentifier(of: element)] + [
+                    kAXTitleAttribute, kAXDescriptionAttribute, kAXHelpAttribute, kAXValueAttribute,
+                ].map { getStringAttribute(element, $0 as CFString) }).compactMap { $0?.lowercased() }
                 if needle.isEmpty || haystack.contains(where: { $0.contains(needle) }),
                    let info = extractElementInfo(from: element) {
                     matches.append(info)
