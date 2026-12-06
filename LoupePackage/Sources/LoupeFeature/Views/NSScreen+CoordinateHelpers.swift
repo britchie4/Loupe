@@ -20,6 +20,19 @@ extension NSScreen {
         primaryScreen?.frame.height ?? 0
     }
 
+    /// An Accessibility frame (top-left origin of the primary screen) in AppKit screen
+    /// coordinates (bottom-left origin), or nil when there's no screen
+    static func appKitFrame(fromAX axFrame: CGRect) -> CGRect? {
+        let primaryHeight = primaryScreenHeight
+        guard primaryHeight > 0 else { return nil }
+        return CGRect(
+            x: axFrame.origin.x,
+            y: primaryHeight - axFrame.origin.y - axFrame.height,
+            width: axFrame.width,
+            height: axFrame.height
+        )
+    }
+
     /// Returns the screen whose frame contains `point` (in AppKit screen coordinates).
     ///
     /// Useful for clamping UI elements (labels, popovers) to the correct monitor

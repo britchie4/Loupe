@@ -50,7 +50,7 @@ public final class FloatingToolbarWindowController: NSWindowController, Observab
     /// How long the bar takes to morph into the icon when closing, in seconds
     static let closeMorphDuration: TimeInterval = 0.5
     /// The collapsed icon's footprint in the window's bottom-right corner
-    /// (the 52 x 44 glass circle plus its 6-point top and right padding)
+    /// (the 44-point glass circle plus 3 points above and below, 4 to the left and 10 to the right)
     static let collapsedIconSize = NSSize(width: 58, height: 50)
 
     /// Where the pointer and window were when the collapsed icon started being dragged

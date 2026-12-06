@@ -82,6 +82,9 @@ public final class AppCoordinator {
     /// Apps the person switched to, most recent first, so the picker can list them first
     private var recentAppIDs: [pid_t] = []
 
+    /// ⌃⌘L: starts or stops inspecting, from any app. Held while Loupe runs.
+    private let inspectionShortcut = GlobalHotKey(.toggleInspection)
+
     // MARK: - Initialization
 
     public init() {
@@ -121,6 +124,10 @@ public final class AppCoordinator {
 
         floatingToolbar.onCheckForUpdates = { [weak self] in
             self?.updater.checkForUpdates()
+        }
+
+        inspectionShortcut.onPress = { [weak self] in
+            self?.toggleInspectionFromShortcut()
         }
     }
 
@@ -165,8 +172,9 @@ public final class AppCoordinator {
         floatingToolbar.setAnnotationStore(annotationStore)
 
         // Bring target app forward AFTER overlay is shown
-        // (showWindow can steal focus, so activate must come last)
-        if let runningApp = NSRunningApplication(processIdentifier: app.id) {
+        // (showWindow can steal focus, so activate must come last).
+        // A menu-bar-only app has no window to bring forward; its menus open from its icon.
+        if !app.isMenuBarOnlyNow, let runningApp = NSRunningApplication(processIdentifier: app.id) {
             runningApp.activate(options: [])
         }
 
@@ -181,6 +189,28 @@ public final class AppCoordinator {
         overlayController?.isInspectionActive = false
         overlayController?.close()
         overlayController = nil
+    }
+
+    /// ⌃⌘L: stop inspecting if Loupe is, otherwise start inspecting the app in front
+    /// (or the app already picked, when Loupe itself or an app it can't inspect is in front)
+    func toggleInspectionFromShortcut() {
+        if floatingToolbar.isExpanded {
+            floatingToolbar.isExpanded = false
+            return
+        }
+        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+           pid != ProcessInfo.processInfo.processIdentifier {
+            // The list is usually current; refresh only for an app that opened since
+            if !inspector.runningApps.contains(where: { $0.id == pid }) {
+                inspector.refreshRunningApps()
+            }
+            if let app = inspector.runningApps.first(where: { $0.id == pid }), selectedApp != app {
+                selectedApp = app
+            }
+        }
+        if !floatingToolbar.isVisible { floatingToolbar.show() }
+        // Expanding starts inspecting, or offers the app list when no app is picked yet
+        floatingToolbar.isExpanded = true
     }
 
     /// Stop inspection when user collapses the toolbar.
@@ -334,6 +364,7 @@ public final class AppCoordinator {
         observeRunningApps()
         configureAgentLink()
         configureQuestionNotifications()
+        inspectionShortcut.register()
 
         // Show the floating toolbar with a fade-in
         if let toolbarWindow = floatingToolbar.window {
@@ -409,9 +440,12 @@ public final class AppCoordinator {
             // Expanding starts inspecting
             floatingToolbar.isExpanded = true
         }
-        // The note points at something in the app, so the app has to be in front first
+        // The note points at something in the app, so the app has to be in front first.
+        // A menu-bar-only app has nothing to bring forward: its note opens at its menu bar icon.
         Task { [weak self] in
-            await self?.bringToFront(app)
+            if !app.isMenuBarOnlyNow {
+                await self?.bringToFront(app)
+            }
             self?.overlayController?.showNote(id: id)
         }
     }
@@ -464,6 +498,7 @@ public final class AppCoordinator {
 
     /// Cleanup before app terminates
     public func cleanup() {
+        inspectionShortcut.unregister()
         agentLink.stop()
         stopInspection()
         onboardingWindow.dismiss()

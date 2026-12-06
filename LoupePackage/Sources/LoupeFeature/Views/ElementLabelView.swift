@@ -22,23 +22,34 @@ public struct ElementLabelView: View {
     let identifier: String?
     let value: String?
     let namingStyle: NamingStyle
+    /// A second line saying how to add a note, where clicking won't (inside menus)
+    let hint: String?
 
-    public init(role: String, title: String?, description: String? = nil, identifier: String?, value: String? = nil, namingStyle: NamingStyle = .humanized) {
+    public init(role: String, title: String?, description: String? = nil, identifier: String?, value: String? = nil, namingStyle: NamingStyle = .humanized, hint: String? = nil) {
         self.role = role
         self.title = title
         self.description = description
         self.identifier = identifier
         self.value = value
         self.namingStyle = namingStyle
+        self.hint = hint
     }
 
     public var body: some View {
-        Group {
-            switch namingStyle {
-            case .humanized:
-                humanizedLabel
-            case .technical:
-                technicalLabel
+        VStack(alignment: .leading, spacing: 2) {
+            Group {
+                switch namingStyle {
+                case .humanized:
+                    humanizedLabel
+                case .technical:
+                    technicalLabel
+                }
+            }
+            if let hint {
+                Text(hint)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(.secondary)
+                    .lineLimit(1)
             }
         }
         .padding(.horizontal, 8)
@@ -119,6 +130,11 @@ public final class ElementLabelWindowController {
     private var window: NSWindow?
     private var hostingView: NSHostingView<ElementLabelView>?
 
+    /// The label's window level, one above the overlay's (which rises above any open menu)
+    var level = NSWindow.Level(rawValue: NSWindow.Level.floating.rawValue + 1) {
+        didSet { window?.level = level }
+    }
+
     public init() {}
 
     /// Show the label near an element frame
@@ -126,14 +142,16 @@ public final class ElementLabelWindowController {
     ///   - element: The accessibility element info
     ///   - highlightFrame: The element's frame in screen coordinates (AppKit coordinate system)
     ///   - namingStyle: The naming style to use for display
-    public func show(for element: AXElementInfo, highlightFrame: CGRect, namingStyle: NamingStyle = .humanized) {
+    ///   - hint: A second line saying how to add a note, where clicking won't
+    public func show(for element: AXElementInfo, highlightFrame: CGRect, namingStyle: NamingStyle = .humanized, hint: String? = nil) {
         let labelView = ElementLabelView(
             role: element.role,
             title: element.title,
             description: element.axDescription,
             identifier: element.identifier,
             value: element.value,
-            namingStyle: namingStyle
+            namingStyle: namingStyle,
+            hint: hint
         )
 
         if window == nil {
@@ -154,14 +172,20 @@ public final class ElementLabelWindowController {
             height: fittingSize.height + 4
         )
 
-        // Position above the highlight, centered horizontally
-        let labelOrigin = NSPoint(
-            x: highlightFrame.midX - labelSize.width / 2,
-            y: highlightFrame.maxY + 8  // 8px above the element
-        )
+        let adjustedOrigin: NSPoint
+        // A label above or below a menu item would cover the items next to it
+        if element.role == "AXMenuItem" {
+            adjustedOrigin = Self.originBeside(highlightFrame, size: labelSize)
+        } else {
+            // Position above the highlight, centered horizontally
+            let labelOrigin = NSPoint(
+                x: highlightFrame.midX - labelSize.width / 2,
+                y: highlightFrame.maxY + 8  // 8px above the element
+            )
 
-        // Ensure label stays on screen
-        let adjustedOrigin = adjustOriginToScreen(labelOrigin, size: labelSize)
+            // Ensure label stays on screen
+            adjustedOrigin = adjustOriginToScreen(labelOrigin, size: labelSize)
+        }
 
         window.setFrame(NSRect(origin: adjustedOrigin, size: labelSize), display: true)
         window.orderFront(nil)
@@ -198,12 +222,39 @@ public final class ElementLabelWindowController {
 
         window.isOpaque = false
         window.backgroundColor = .clear
-        window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.floatingWindow)) + 1)
+        window.level = level
         window.hasShadow = false
         window.ignoresMouseEvents = true
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
 
         self.window = window
+    }
+
+    /// Beside an element, lined up with it: on the left, or on the right when the left side is
+    /// off screen. Menus open near the right of the screen, so the left usually has room.
+    /// - Parameter elementFrame: In AppKit screen coordinates (bottom-left origin)
+    static func originBeside(_ elementFrame: CGRect, size: NSSize) -> NSPoint {
+        originBeside(
+            elementFrame,
+            size: size,
+            visibleFrame: (NSScreen.screen(containing: elementFrame) ?? NSScreen.primaryScreen)?.visibleFrame
+        )
+    }
+
+    /// - Parameter visibleFrame: The usable part of the element's screen, if known
+    nonisolated static func originBeside(_ elementFrame: CGRect, size: NSSize, visibleFrame visible: CGRect?) -> NSPoint {
+        let gap: CGFloat = 10
+        var x = elementFrame.minX - gap - size.width
+        if let visible, x < visible.minX + 4 {
+            x = elementFrame.maxX + gap
+        }
+        var y = elementFrame.midY - size.height / 2
+        if let visible {
+            // Neither side has room (a very wide menu): stay on screen, even over the menu
+            x = min(max(x, visible.minX + 4), visible.maxX - size.width - 4)
+            y = min(max(y, visible.minY + 4), visible.maxY - size.height - 4)
+        }
+        return NSPoint(x: x, y: y)
     }
 
     private func adjustOriginToScreen(_ origin: NSPoint, size: NSSize) -> NSPoint {
