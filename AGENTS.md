@@ -33,6 +33,7 @@ Choose verification for the affected behavior. Documentation-only changes do not
 - Clean build (only when asked, per the working agreements): `xcodebuild -workspace Loupe.xcworkspace -scheme Loupe clean`
 - For visible or interaction changes, verify the running app with the relevant Accessibility permission state and on the affected display arrangement.
 - Report user impact, checks performed, permission or signing assumptions, and anything that still requires a real-device or packaged-app check.
+- Releasing a new version: follow `.agents/skills/release-loupe/SKILL.md`. It builds, signs and notarizes privately, then stops for Brent's go-ahead before anything public (the GitHub release and the update feed).
 
 ## macOS behavior that has caught us
 
