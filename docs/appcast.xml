@@ -6,6 +6,36 @@
         <description>Updates for Loupe</description>
         <language>en</language>
         <item>
+            <title>Loupe 2.3.0</title>
+            <pubDate>Sun, 06 Dec 2026 17:42:04 +0000</pubDate>
+            <sparkle:version>11</sparkle:version>
+            <sparkle:shortVersionString>2.3.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <p>Loupe 2.3 works in menus and menu bar apps, and starts from any app with a keyboard shortcut.</p>
+                <h3>New</h3>
+                <ul>
+                    <li><b>Menu bar apps.</b> Apps that live in the menu bar now show up in Loupe's app list. Open the app's menu or panel and Loupe highlights what's under your pointer, like in any other window.</li>
+                    <li><b>Notes in menus.</b> In a menu, a click chooses the item, so point at it and press the spacebar to add a note. While the menu is closed, the app's menu bar icon shows how many notes are inside. Open the menu to see each note on its item, then point at a badge and press the spacebar to open it.</li>
+                    <li><b>⌃⌘L starts or stops inspecting from any app.</b> It inspects the app you're in, so there's no need to pick it first.</li>
+                </ul>
+                <h3>Changed</h3>
+                <ul>
+                    <li><b>Escape stops inspecting</b> while you work in the app you're inspecting. Before, it only worked when Loupe was in front. Menus and open notes still close with Escape as usual.</li>
+                    <li>Settings now lists Loupe's keyboard shortcuts.</li>
+                </ul>
+                <h3>Fixed</h3>
+                <ul>
+                    <li>The bottom edge of the collapsed toolbar's circle is no longer cut off.</li>
+                    <li>Notes on SwiftUI menu items no longer give your agent <code>menuAction:</code> to search for, a name every SwiftUI menu item shares.</li>
+                </ul>
+            ]]></description>
+            <enclosure url="https://github.com/britchie4/Loupe/releases/download/v2.3.0/Loupe-v2.3.0.dmg"
+                       type="application/octet-stream"
+                       sparkle:edSignature="V/pLZLdsp1GPdz1Pdneo5PVyXxwmKVMsSHaayV5EibJNe4c4C+vXnPtjOrbMzkbnewzGlOwgo+VwIE9IooePCQ=="
+                       length="4614168" />
+        </item>
+        <item>
             <title>Loupe 2.2.0</title>
             <pubDate>Fri, 04 Dec 2026 14:21:38 +0000</pubDate>
             <sparkle:version>10</sparkle:version>
