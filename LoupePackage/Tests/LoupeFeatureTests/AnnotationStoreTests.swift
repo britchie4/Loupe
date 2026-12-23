@@ -73,6 +73,58 @@ struct AnnotationStoreTests {
         #expect(store.notes(forAppKey: "com.example.b").count == 1)
     }
 
+    @Test func undoBringsClearedNotesBackWithTheirReplies() throws {
+        let url = tempURL()
+        let store = AnnotationStore(fileURL: url)
+        store.selectApp(key: "com.example.a")
+        let first = store.addAnnotation(text: "A1", for: element(title: "One"), appName: "A", bundleIdentifier: "com.example.a")
+        _ = store.addAnnotation(text: "A2", for: element(title: "Two"), appName: "A", bundleIdentifier: "com.example.a")
+        store.setStatus(id: first.id, to: .done, message: "Changed it")
+        let before = store.annotations
+
+        store.clear()
+        #expect(store.annotations.isEmpty)
+        #expect(store.undoableClearCount == 2)
+
+        store.undoClear()
+        #expect(store.annotations == before)
+        #expect(store.undoableClearCount == 0)
+        // They're back on disk too
+        let reopened = AnnotationStore(fileURL: url)
+        reopened.selectApp(key: "com.example.a")
+        #expect(reopened.annotations.map(\.id) == before.map(\.id))
+    }
+
+    @Test func undoIsOfferedOnlyForTheClearedApp() {
+        let store = AnnotationStore(fileURL: nil)
+        store.selectApp(key: "com.example.a")
+        _ = store.addAnnotation(text: "A1", for: element(title: "One"), appName: "A", bundleIdentifier: "com.example.a")
+        store.clear()
+
+        store.selectApp(key: "com.example.b")
+        #expect(store.undoableClearCount == 0)
+        store.undoClear()
+        #expect(store.annotations.isEmpty)
+
+        store.selectApp(key: "com.example.a")
+        #expect(store.undoableClearCount == 1)
+    }
+
+    @Test func addingANoteAfterClearingStartsOver() {
+        let store = AnnotationStore(fileURL: nil)
+        store.selectApp(key: "com.example.a")
+        _ = store.addAnnotation(text: "Old", for: element(title: "One"), appName: "A", bundleIdentifier: "com.example.a")
+        store.clear()
+        // Clearing again with nothing there keeps the first set
+        store.clear()
+        #expect(store.undoableClearCount == 1)
+
+        _ = store.addAnnotation(text: "New", for: element(title: "Two"), appName: "A", bundleIdentifier: "com.example.a")
+        #expect(store.undoableClearCount == 0)
+        store.undoClear()
+        #expect(store.annotations.map(\.text) == ["New"])
+    }
+
     @Test func editAndDeleteKeepIdentity() throws {
         let store = AnnotationStore(fileURL: nil)
         store.selectApp(key: "com.example.a")

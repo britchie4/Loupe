@@ -163,10 +163,10 @@ struct SwiftUIElementNamingTests {
         #expect(SearchPatternGenerator.patterns(identifier: nil, title: nil, value: "one\ntwo", role: "AXStaticText").isEmpty)
     }
 
-    @Test func agentSeesNameAndPatternsInListNotes() throws {
+    @Test func agentSeesNameAndPatternsInListNotes() async throws {
         addNote()
         let request: JSONValue = ["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": "list_notes", "arguments": [:]]]
-        let response = try #require(handler.handle(message: request))
+        let response = try #require(await handler.handle(message: request))
         guard case .array(let notes)? = response["result"]?["structuredContent"]?["notes"] else {
             Issue.record("list_notes returned no notes")
             return

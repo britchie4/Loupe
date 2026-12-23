@@ -153,7 +153,7 @@ public enum NoteAttention: Equatable, Sendable {
             self = .dismissed
         case .pending, .seen:
             if let last = note.replies.last, last.author == .agent {
-                self = last.text.contains("?") ? .questionForYou : .agentReplied
+                self = AgentQuestion.isAsked(in: last.text) ? .questionForYou : .agentReplied
             } else {
                 self = note.status == .seen ? .agentWorking : .waiting
             }

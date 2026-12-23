@@ -5,7 +5,7 @@ import AppKit
 // MARK: - Relative Position
 
 /// Describes the spatial relationship of a sibling element
-public enum RelativePosition: String, Equatable, Codable {
+public enum RelativePosition: String, Equatable, Codable, Sendable {
     case before  // Appears before in reading order (typically left/above)
     case after   // Appears after in reading order (typically right/below)
     case above   // Spatially above
@@ -15,7 +15,7 @@ public enum RelativePosition: String, Equatable, Codable {
 // MARK: - Sibling Info
 
 /// Information about a sibling element for disambiguation context
-public struct SiblingInfo: Equatable, Codable {
+public struct SiblingInfo: Equatable, Codable, Sendable {
     public let role: String
     public let identifier: String?
     public let title: String?
@@ -51,7 +51,7 @@ public struct SiblingInfo: Equatable, Codable {
 // MARK: - Hierarchy Node
 
 /// Represents a single node in the accessibility hierarchy with identifying attributes
-public struct HierarchyNode: Equatable, Codable {
+public struct HierarchyNode: Equatable, Codable, Sendable {
     public let role: String
     public let subrole: String?
     public let identifier: String?
@@ -171,8 +171,9 @@ public struct SearchPatternGenerator {
 
 // MARK: - AX Element Info
 
-/// Represents metadata extracted from an AXUIElement
-public struct AXElementInfo: Identifiable, Equatable {
+/// Represents metadata extracted from an AXUIElement. It's read off the main thread and never
+/// changes afterwards; the element reference inside it may be used from any thread.
+public struct AXElementInfo: Identifiable, Equatable, @unchecked Sendable {
     public let id = UUID()
     public let role: String
     public let subrole: String?

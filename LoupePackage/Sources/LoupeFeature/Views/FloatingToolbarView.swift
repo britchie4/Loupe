@@ -93,9 +93,12 @@ public struct FloatingToolbarView: View {
     let availableApps: [TargetApp]
     let showCopySuccess: Bool
     let annotationCount: Int
+    /// How many notes Clear just removed, while they can still be brought back
+    let undoableClearCount: Int
     let settings: LoupeSettings
     let onCopyFeedback: () -> Void
     let onClearAnnotations: () -> Void
+    let onUndoClear: () -> Void
     let onRefreshApps: () -> Void
     let onCheckForUpdates: () -> Void
 
@@ -112,9 +115,11 @@ public struct FloatingToolbarView: View {
         availableApps: [TargetApp],
         showCopySuccess: Bool,
         annotationCount: Int,
+        undoableClearCount: Int = 0,
         settings: LoupeSettings,
         onCopyFeedback: @escaping () -> Void,
         onClearAnnotations: @escaping () -> Void,
+        onUndoClear: @escaping () -> Void = {},
         onRefreshApps: @escaping () -> Void,
         onCheckForUpdates: @escaping () -> Void = {}
     ) {
@@ -123,9 +128,11 @@ public struct FloatingToolbarView: View {
         self.availableApps = availableApps
         self.showCopySuccess = showCopySuccess
         self.annotationCount = annotationCount
+        self.undoableClearCount = undoableClearCount
         self.settings = settings
         self.onCopyFeedback = onCopyFeedback
         self.onClearAnnotations = onClearAnnotations
+        self.onUndoClear = onUndoClear
         self.onRefreshApps = onRefreshApps
         self.onCheckForUpdates = onCheckForUpdates
     }
@@ -235,15 +242,7 @@ public struct FloatingToolbarView: View {
                 action: onCopyFeedback
             )
 
-            // Clear annotations
-            ToolbarButton(
-                icon: "trash",
-                label: "Clear",
-                isActive: false,
-                isDisabled: annotationCount == 0
-            ) {
-                onClearAnnotations()
-            }
+            clearButton
 
             // Settings
             ToolbarButton(
@@ -276,6 +275,34 @@ public struct FloatingToolbarView: View {
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
             if abs(width - expandedBarWidth) > 0.5 { expandedBarWidth = width }
         }
+    }
+
+    /// Clear, which turns into Undo until the next note is added, since one stray click next
+    /// to Copy would otherwise lose every note and the agent's replies
+    @ViewBuilder
+    private var clearButton: some View {
+        if undoableClearCount > 0 {
+            ToolbarButton(
+                icon: "arrow.uturn.backward",
+                label: "Undo",
+                isActive: false,
+                action: onUndoClear
+            )
+            .help(Self.undoClearHelp(count: undoableClearCount))
+            .accessibilityHint(Self.undoClearHelp(count: undoableClearCount))
+        } else {
+            ToolbarButton(
+                icon: "trash",
+                label: "Clear",
+                isActive: false,
+                isDisabled: annotationCount == 0,
+                action: onClearAnnotations
+            )
+        }
+    }
+
+    static func undoClearHelp(count: Int) -> String {
+        count == 1 ? "Bring back the note you cleared" : "Bring back the \(count) notes you cleared"
     }
 
     /// Diameter of the collapsed icon's glass circle
@@ -350,15 +377,7 @@ public struct FloatingToolbarView: View {
                 action: onCopyFeedback
             )
 
-            // Clear annotations
-            ToolbarButton(
-                icon: "trash",
-                label: "Clear",
-                isActive: false,
-                isDisabled: annotationCount == 0
-            ) {
-                onClearAnnotations()
-            }
+            clearButton
 
             // Settings
             ToolbarButton(

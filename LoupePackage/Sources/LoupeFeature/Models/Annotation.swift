@@ -218,8 +218,14 @@ public final class AnnotationStore: ObservableObject {
     /// so Loupe can tell them without their having to watch the badges
     public let agentAskedQuestion = PassthroughSubject<Annotation, Never>()
 
+    /// How many of the current app's notes were just cleared and can be brought back
+    @Published public private(set) var undoableClearCount = 0
+
     /// Every app's notes, keyed by `appKey`
     private var notesByApp: [String: [Annotation]] = [:]
+
+    /// Notes each app had when they were cleared, until a new note is added or Loupe quits
+    private var clearedNotes: [String: [Annotation]] = [:]
 
     /// Where notes are saved; nil keeps them in memory only
     private let fileURL: URL?
@@ -279,6 +285,7 @@ public final class AnnotationStore: ObservableObject {
         text: String,
         for element: AXElementInfo,
         windowTitle: String? = nil,
+        allAttributes: [String: String]? = nil,
         appName: String = "",
         bundleIdentifier: String? = nil
     ) -> Annotation {
@@ -301,9 +308,11 @@ public final class AnnotationStore: ObservableObject {
             bundleIdentifier: bundleIdentifier,
             siblings: element.siblings,
             windowLevel: element.windowLevel,
-            allAttributes: element.allAttributes
+            allAttributes: allAttributes ?? element.allAttributes
         )
         notesByApp[key, default: []].append(annotation)
+        // The person has started over, and the new note took a cleared note's number
+        clearedNotes[key] = nil
         didChange()
         return annotation
     }
@@ -370,10 +379,18 @@ public final class AnnotationStore: ObservableObject {
         }
     }
 
-    /// Clear the current app's notes
+    /// Clear the current app's notes. `undoClear` brings them back.
     public func clear() {
-        guard let key = currentAppKey else { return }
+        guard let key = currentAppKey, let notes = notesByApp[key], !notes.isEmpty else { return }
+        clearedNotes[key] = notes
         notesByApp[key] = nil
+        didChange()
+    }
+
+    /// Bring back the current app's notes as they were when they were cleared, replies and all
+    public func undoClear() {
+        guard let key = currentAppKey, let notes = clearedNotes.removeValue(forKey: key) else { return }
+        notesByApp[key] = notes + (notesByApp[key] ?? [])
         didChange()
     }
 
@@ -407,6 +424,8 @@ public final class AnnotationStore: ObservableObject {
 
     private func refreshCurrent() {
         annotations = currentAppKey.flatMap { notesByApp[$0] } ?? []
+        let cleared = currentAppKey.flatMap { clearedNotes[$0]?.count } ?? 0
+        if cleared != undoableClearCount { undoableClearCount = cleared }
     }
 
     // MARK: - Persistence

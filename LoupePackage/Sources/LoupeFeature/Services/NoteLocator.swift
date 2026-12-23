@@ -105,15 +105,17 @@ public final class NoteLocator {
     }
 
     /// Look for one note's element right away, searching every window if it isn't under its
-    /// badge. For agent tools that need the element's current spot; blocks the main thread
-    /// for as long as the search takes.
+    /// badge. For agent tools that need the element's current spot.
+    /// - Returns: nil for notes Loupe doesn't follow
     @discardableResult
-    public func locateNow(_ note: Annotation, in app: TargetApp) -> NoteElementLocation? {
+    func locateNow(_ note: Annotation, in app: TargetApp) async -> NoteElementLocation? {
         guard Self.isTrackable(note) else { return nil }
-        let element = Self.makeAppElement(pid: app.id)
-        if let result = ElementSearch.locate([target(for: note)], in: element, searchWindows: true) {
-            apply(result, missingAfter: 1)
+        let element = UncheckedElement(element: Self.makeAppElement(pid: app.id))
+        let target = target(for: note)
+        let result = await AXWork.run(on: AXWork.search) {
+            ElementSearch.locate([target], in: element.element, searchWindows: true)
         }
+        if let result { apply(result, missingAfter: 1) }
         return locations[note.id]
     }
 
@@ -187,12 +189,6 @@ public final class NoteLocator {
     }
 }
 
-/// Lets an accessibility element cross to the background search. The reference never
-/// changes, and the Accessibility API may be called from any thread.
-struct UncheckedElement: @unchecked Sendable {
-    let element: AXUIElement
-}
-
 // MARK: - Element Search
 
 /// One note's element to look for
@@ -226,18 +222,30 @@ enum ElementSearch {
 
     /// Look for each target's element: first under its badge, then (when `searchWindows`)
     /// through the app's windows for any that moved.
-    /// - Returns: nil when the app has no windows (it's launching, quitting or minimized),
-    ///   in which case nothing should change
+    /// - Returns: nil when the app has no windows (it's launching, quitting or minimized) or
+    ///   stopped answering partway, in which case nothing should change
     static func locate(_ targets: [ElementSearchTarget], in app: AXUIElement, searchWindows: Bool) -> ElementSearchResult? {
-        let windows = AXRead.windows(of: app)
+        let reader = AXReader()
+        let result = locate(targets, in: app, searchWindows: searchWindows, reader: reader)
+        // An app that went quiet didn't lose its elements
+        return reader.stop == nil ? result : nil
+    }
+
+    private static func locate(
+        _ targets: [ElementSearchTarget],
+        in app: AXUIElement,
+        searchWindows: Bool,
+        reader: AXReader
+    ) -> ElementSearchResult? {
+        let windows = reader.windows(of: app)
         guard !windows.isEmpty else { return nil }
-        let windowFrame = AXRead.focusedWindow(of: app).flatMap(AXRead.frame) ?? AXRead.frame(windows[0])
+        let windowFrame = reader.focusedWindow(of: app).flatMap(reader.frame) ?? reader.frame(windows[0])
         var result = ElementSearchResult(windowOrigin: windowFrame?.origin)
 
         var moved: [(target: ElementSearchTarget, expected: CGRect)] = []
         for target in targets {
             let expected = target.lastSeen.frame(currentWindowFrame: windowFrame)
-            let spot = checkSpot(for: target.fingerprint, at: expected, in: app)
+            let spot = checkSpot(for: target.fingerprint, at: expected, in: app, reader: reader)
             if let frame = spot.confident {
                 result.found[target.id] = frame
             } else if !target.fingerprint.hasIdentity {
@@ -254,7 +262,7 @@ enum ElementSearch {
 
         guard searchWindows, !moved.isEmpty else { return result }
         result.searchedWindows = true
-        let matches = searchWindowsForMatches(moved, windows: windows)
+        let matches = searchWindowsForMatches(moved, windows: windows, reader: reader)
         for (target, _) in moved {
             if let frame = matches[target.id] {
                 result.found[target.id] = frame
@@ -267,26 +275,27 @@ enum ElementSearch {
 
     /// Whether the note's element is at its spot now, confidently matched. Reads only.
     static func isShowing(_ fingerprint: ElementFingerprint, at frame: CGRect, in app: AXUIElement) -> Bool {
-        checkSpot(for: fingerprint, at: frame, in: app).confident != nil
+        checkSpot(for: fingerprint, at: frame, in: app, reader: AXReader()).confident != nil
     }
 
     /// Check the element under a badge's spot, and a few of its ancestors
     private static func checkSpot(
         for fingerprint: ElementFingerprint,
         at expected: CGRect,
-        in app: AXUIElement
+        in app: AXUIElement,
+        reader: AXReader
     ) -> (confident: CGRect?, sameKind: CGRect?) {
-        var element = AXRead.element(at: CGPoint(x: expected.midX, y: expected.midY), in: app)
+        var element = reader.element(at: CGPoint(x: expected.midX, y: expected.midY), in: app)
         var sameKind: CGRect?
         var steps = 0
         while let current = element, steps <= ancestorsToCheck {
-            if let role = AXRead.string(current, kAXRoleAttribute), role == fingerprint.role,
-               let frame = AXRead.frame(current), !frame.isEmpty,
-               let score = fingerprint.matchScore(AXRead.fingerprint(of: current, role: role, pathRoles: [])) {
+            if let role = reader.string(current, kAXRoleAttribute), role == fingerprint.role,
+               let frame = reader.frame(current), !frame.isEmpty,
+               let score = fingerprint.matchScore(reader.fingerprint(of: current, role: role, pathRoles: [])) {
                 if score >= ElementFingerprint.confidentScore { return (frame, nil) }
                 if sameKind == nil { sameKind = frame }
             }
-            element = AXRead.element(current, kAXParentAttribute)
+            element = reader.element(current, kAXParentAttribute)
             steps += 1
         }
         return (nil, sameKind)
@@ -296,21 +305,22 @@ enum ElementSearch {
     /// confidently; among several, the best score wins, then the one closest to where it was.
     private static func searchWindowsForMatches(
         _ moved: [(target: ElementSearchTarget, expected: CGRect)],
-        windows: [AXUIElement]
+        windows: [AXUIElement],
+        reader: AXReader
     ) -> [UUID: CGRect] {
         let roles = Set(moved.map(\.target.fingerprint.role))
         var best: [UUID: (score: Int, distance: CGFloat, frame: CGRect)] = [:]
         var queue: [(element: AXUIElement, path: [String], depth: Int)] = windows.map { ($0, ["AXApplication"], 0) }
         var index = 0
 
-        while index < queue.count, index < maxVisited {
+        while index < queue.count, index < maxVisited, reader.stop == nil {
             let (element, parentPath, depth) = queue[index]
             index += 1
-            guard let role = AXRead.string(element, kAXRoleAttribute) else { continue }
+            guard let role = reader.string(element, kAXRoleAttribute) else { continue }
             let path = parentPath + [role]
 
-            if roles.contains(role), let frame = AXRead.frame(element), !frame.isEmpty {
-                let candidate = AXRead.fingerprint(of: element, role: role, pathRoles: path)
+            if roles.contains(role), let frame = reader.frame(element), !frame.isEmpty {
+                let candidate = reader.fingerprint(of: element, role: role, pathRoles: path)
                 for (target, expected) in moved where target.fingerprint.role == role {
                     guard let score = target.fingerprint.matchScore(candidate),
                           score >= ElementFingerprint.confidentScore else { continue }
@@ -324,77 +334,9 @@ enum ElementSearch {
             }
 
             if depth < maxDepth, queue.count < maxVisited {
-                queue.append(contentsOf: AXRead.children(of: element).map { ($0, path, depth + 1) })
+                queue.append(contentsOf: reader.children(of: element).map { ($0, path, depth + 1) })
             }
         }
         return best.mapValues(\.frame)
-    }
-}
-
-// MARK: - Accessibility Reading
-
-/// Small, thread-safe readers for accessibility attributes
-enum AXRead {
-    static func string(_ element: AXUIElement, _ attribute: String) -> String? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success else { return nil }
-        return value as? String
-    }
-
-    static func element(_ element: AXUIElement, _ attribute: String) -> AXUIElement? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, attribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return (value as! AXUIElement)
-    }
-
-    static func children(of element: AXUIElement) -> [AXUIElement] {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &value) == .success else { return [] }
-        return value as? [AXUIElement] ?? []
-    }
-
-    static func windows(of app: AXUIElement) -> [AXUIElement] {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app, kAXWindowsAttribute as CFString, &value) == .success else { return [] }
-        return value as? [AXUIElement] ?? []
-    }
-
-    static func focusedWindow(of app: AXUIElement) -> AXUIElement? {
-        element(app, kAXFocusedWindowAttribute)
-    }
-
-    /// The app's element at a screen point (AX coordinates, top-left origin)
-    static func element(at point: CGPoint, in app: AXUIElement) -> AXUIElement? {
-        var element: AXUIElement?
-        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &element) == .success else { return nil }
-        return element
-    }
-
-    static func frame(_ element: AXUIElement) -> CGRect? {
-        var positionValue: CFTypeRef?
-        var sizeValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &positionValue) == .success,
-              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeValue) == .success,
-              let positionValue, let sizeValue,
-              CFGetTypeID(positionValue) == AXValueGetTypeID(),
-              CFGetTypeID(sizeValue) == AXValueGetTypeID() else { return nil }
-        var point = CGPoint.zero
-        var size = CGSize.zero
-        guard AXValueGetValue(positionValue as! AXValue, .cgPoint, &point),
-              AXValueGetValue(sizeValue as! AXValue, .cgSize, &size) else { return nil }
-        return CGRect(origin: point, size: size)
-    }
-
-    static func fingerprint(of element: AXUIElement, role: String, pathRoles: [String]) -> ElementFingerprint {
-        ElementFingerprint(
-            role: role,
-            subrole: string(element, kAXSubroleAttribute),
-            identifier: string(element, kAXIdentifierAttribute),
-            title: string(element, kAXTitleAttribute),
-            description: string(element, kAXDescriptionAttribute),
-            value: role == "AXStaticText" ? string(element, kAXValueAttribute) : nil,
-            pathRoles: pathRoles
-        )
     }
 }

@@ -97,16 +97,15 @@ struct MCPSkillsTests {
         MCPHandler(tools: [], skills: AgentSkill.bundled)
     }
 
-    private func reply(_ handler: MCPHandler, _ json: String) throws -> JSONValue {
-        try JSONValue.parse(try #require(handler.handle(line: Data(json.utf8))))
+    private func reply(_ handler: MCPHandler, _ json: String, onAgent: ((String) -> Void)? = nil) async throws -> JSONValue {
+        try JSONValue.parse(try #require(await handler.handle(line: Data(json.utf8), onClientIdentified: onAgent)))
     }
 
-    @Test func discoverAnnouncesSkillsAndNamesTheAgent() throws {
+    @Test func discoverAnnouncesSkillsAndNamesTheAgent() async throws {
         let handler = handler()
         var agent: String?
-        handler.onClientIdentified = { agent = $0 }
 
-        let response = try reply(handler, #"{"jsonrpc":"2.0","id":"x","method":"server/discover","params":{\#(modernMeta)}}"#)
+        let response = try await reply(handler, #"{"jsonrpc":"2.0","id":"x","method":"server/discover","params":{\#(modernMeta)}}"#, onAgent: { agent = $0 })
         let result = try #require(response["result"])
         #expect(result["resultType"] == "complete")
         #expect(result["supportedVersions"] == ["2026-07-28"])
@@ -119,16 +118,16 @@ struct MCPSkillsTests {
         #expect(agent == "Claude Code")
     }
 
-    @Test func olderAgentsLearnAboutSkillsInTheHandshake() throws {
-        let response = try reply(handler(), #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#)
+    @Test func olderAgentsLearnAboutSkillsInTheHandshake() async throws {
+        let response = try await reply(handler(), #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#)
         #expect(response["result"]?["capabilities"]?["extensions"]?["io.modelcontextprotocol/skills"] == [:])
         // Older agents get results in the older shape
-        let tools = try reply(handler(), #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+        let tools = try await reply(handler(), #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
         #expect(tools["result"]?["resultType"] == nil)
     }
 
-    @Test func unsupportedModernVersionListsTheOnesLoupeSpeaks() throws {
-        let response = try reply(handler(), #"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01"}}}"#)
+    @Test func unsupportedModernVersionListsTheOnesLoupeSpeaks() async throws {
+        let response = try await reply(handler(), #"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2099-01-01"}}}"#)
         #expect(response["error"]?["code"] == -32022)
         #expect(response["error"]?["data"]?["requested"] == "2099-01-01")
         guard case .array(let supported)? = response["error"]?["data"]?["supported"] else {
@@ -141,9 +140,9 @@ struct MCPSkillsTests {
 
     /// Load the skill the way the spec tells a host to: list it, read each file in the manifest,
     /// and check every file's size and digest, and SKILL.md's frontmatter, against the listing.
-    @Test func skillVerifiesTheWayAHostChecksIt() throws {
+    @Test func skillVerifiesTheWayAHostChecksIt() async throws {
         let handler = handler()
-        let list = try reply(handler, #"{"jsonrpc":"2.0","id":1,"method":"skills/list","params":{\#(modernMeta)}}"#)
+        let list = try await reply(handler, #"{"jsonrpc":"2.0","id":1,"method":"skills/list","params":{\#(modernMeta)}}"#)
         #expect(list["result"]?["resultType"] == "complete")
         #expect(list["result"]?["cacheScope"] == "public")
         guard case .array(let entries)? = list["result"]?["skills"], let entry = entries.first else {
@@ -160,7 +159,7 @@ struct MCPSkillsTests {
         #expect(manifest.count == 3)
         for (index, file) in manifest.enumerated() {
             let uri = try #require(file["uri"]?.stringValue)
-            let read = try reply(handler, #"{"jsonrpc":"2.0","id":\#(index + 10),"method":"resources/read","params":{"uri":"\#(uri)",\#(modernMeta)}}"#)
+            let read = try await reply(handler, #"{"jsonrpc":"2.0","id":\#(index + 10),"method":"resources/read","params":{"uri":"\#(uri)",\#(modernMeta)}}"#)
             #expect(read["result"]?["resultType"] == "complete")
             let content = try #require(read["result"]?["contents"].flatMap { if case .array(let items) = $0 { items.first } else { nil } })
             #expect(content["uri"]?.stringValue == uri)
@@ -177,23 +176,23 @@ struct MCPSkillsTests {
         }
     }
 
-    @Test func getsASkillByURIAndRefusesUnknownOnes() throws {
+    @Test func getsASkillByURIAndRefusesUnknownOnes() async throws {
         let handler = handler()
-        let known = try reply(handler, #"{"jsonrpc":"2.0","id":1,"method":"skills/get","params":{"uri":"skill://loupe-notes/SKILL.md"}}"#)
+        let known = try await reply(handler, #"{"jsonrpc":"2.0","id":1,"method":"skills/get","params":{"uri":"skill://loupe-notes/SKILL.md"}}"#)
         #expect(known["result"]?["skill"]?["uri"] == "skill://loupe-notes/SKILL.md")
 
-        let unknownSkill = try reply(handler, #"{"jsonrpc":"2.0","id":2,"method":"skills/get","params":{"uri":"skill://nope/SKILL.md"}}"#)
+        let unknownSkill = try await reply(handler, #"{"jsonrpc":"2.0","id":2,"method":"skills/get","params":{"uri":"skill://nope/SKILL.md"}}"#)
         #expect(unknownSkill["error"]?["code"] == -32602)
 
-        let unknownFile = try reply(handler, #"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"skill://loupe-notes/missing.md"}}"#)
+        let unknownFile = try await reply(handler, #"{"jsonrpc":"2.0","id":3,"method":"resources/read","params":{"uri":"skill://loupe-notes/missing.md"}}"#)
         #expect(unknownFile["error"]?["code"] == -32602)
 
-        let outsideTheSkill = try reply(handler, #"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skill://loupe-notes/../../etc/passwd"}}"#)
+        let outsideTheSkill = try await reply(handler, #"{"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"skill://loupe-notes/../../etc/passwd"}}"#)
         #expect(outsideTheSkill["error"]?["code"] == -32602)
     }
 
-    @Test func generalResourceListingStaysEmpty() throws {
-        let list = try reply(handler(), #"{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{\#(modernMeta)}}"#)
+    @Test func generalResourceListingStaysEmpty() async throws {
+        let list = try await reply(handler(), #"{"jsonrpc":"2.0","id":1,"method":"resources/list","params":{\#(modernMeta)}}"#)
         #expect(list["result"]?["resources"] == [])
     }
 }

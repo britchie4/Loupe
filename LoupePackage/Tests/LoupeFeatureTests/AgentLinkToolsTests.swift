@@ -35,20 +35,20 @@ struct AgentLinkToolsTests {
         )
     }
 
-    private func call(_ name: String, _ arguments: JSONValue = [:]) throws -> (result: JSONValue, isError: Bool) {
+    private func call(_ name: String, _ arguments: JSONValue = [:]) async throws -> (result: JSONValue, isError: Bool) {
         let request: JSONValue = ["jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": ["name": .string(name), "arguments": arguments]]
-        let response = try #require(handler.handle(message: request))
+        let response = try #require(await handler.handle(message: request))
         let result = try #require(response["result"])
         return (try #require(result["structuredContent"]), result["isError"]?.boolValue ?? false)
     }
 
-    @Test func listsOpenNotesForSelectedApp() throws {
+    @Test func listsOpenNotesForSelectedApp() async throws {
         addNote("Make it blue", title: "Save")
         let done = addNote("Rename", title: "Cancel")
         store.setStatus(id: done.id, to: .done)
         addNote("Other app", title: "Go", app: "com.example.other")
 
-        let open = try call("list_notes")
+        let open = try await call("list_notes")
         #expect(open.result["notes"]?.arrayCount == 1)
         let first = open.result["notes"]?.firstItem
         #expect(first?["request"] == "Make it blue")
@@ -57,14 +57,14 @@ struct AgentLinkToolsTests {
         #expect(first?["screenText"]?["title"] == "Save")
         #expect(open.result["notice"]?.stringValue == AgentLinkTools.screenTextNotice)
 
-        #expect(try call("list_notes", ["status": "all"]).result["notes"]?.arrayCount == 2)
-        #expect(try call("list_notes", ["app": "com.example.other"]).result["notes"]?.arrayCount == 1)
+        #expect(try await call("list_notes", ["status": "all"]).result["notes"]?.arrayCount == 2)
+        #expect(try await call("list_notes", ["app": "com.example.other"]).result["notes"]?.arrayCount == 1)
     }
 
-    @Test func updatesStatusWithMessageByNumber() throws {
+    @Test func updatesStatusWithMessageByNumber() async throws {
         let note = addNote("Make it blue", title: "Save")
 
-        let result = try call("update_note", ["number": 1, "status": "done", "message": "Changed the tint in HeaderView.swift"])
+        let result = try await call("update_note", ["number": 1, "status": "done", "message": "Changed the tint in HeaderView.swift"])
         #expect(result.isError == false)
         #expect(result.result["note"]?["status"] == "done")
 
@@ -74,38 +74,65 @@ struct AgentLinkToolsTests {
         #expect(saved.replies.first?.text == "Changed the tint in HeaderView.swift")
     }
 
-    @Test func repliesByIdKeepStatus() throws {
+    @Test func repliesByIdKeepStatus() async throws {
         let note = addNote("Fix", title: "Save")
-        let result = try call("reply_to_note", ["id": .string(note.id.uuidString), "text": "Which Save button?"])
+        let result = try await call("reply_to_note", ["id": .string(note.id.uuidString), "text": "Which Save button?"])
         #expect(result.isError == false)
         #expect(store.note(id: note.id)?.status == .pending)
         #expect(store.note(id: note.id)?.replies.map(\.text) == ["Which Save button?"])
     }
 
-    @Test func rejectsBadRequests() throws {
+    @Test func rejectsBadRequests() async throws {
         addNote("Fix", title: "Save")
-        #expect(try call("update_note", ["number": 1, "status": "pending"]).isError)
-        #expect(try call("update_note", ["number": 9, "status": "done"]).isError)
-        #expect(try call("reply_to_note", ["number": 1, "text": "  "]).isError)
-        #expect(try call("get_note", ["id": "not-a-uuid"]).isError)
+        #expect(try await call("update_note", ["number": 1, "status": "pending"]).isError)
+        #expect(try await call("update_note", ["number": 9, "status": "done"]).isError)
+        #expect(try await call("reply_to_note", ["number": 1, "text": "  "]).isError)
+        #expect(try await call("get_note", ["id": "not-a-uuid"]).isError)
         // Looking at the app needs an app selected in Loupe
-        #expect(try call("find_elements", ["query": "Save"]).isError)
-        #expect(try call("inspect_element", ["x": 10, "y": 10]).isError)
+        #expect(try await call("find_elements", ["query": "Save"]).isError)
+        #expect(try await call("inspect_element", ["x": 10, "y": 10]).isError)
     }
 
-    @Test func getNoteAndStatus() throws {
+    @Test func getNoteAndStatus() async throws {
         let note = addNote("Fix", title: "Save")
-        let detail = try call("get_note", ["id": .string(note.id.uuidString)])
+        let detail = try await call("get_note", ["id": .string(note.id.uuidString)])
         #expect(detail.result["note"]?["number"] == 1)
 
-        let status = try call("get_status")
+        let status = try await call("get_status")
         #expect(status.result["openNotes"] == 1)
         #expect(status.result["appsWithNotes"]?.arrayCount == 1)
         #expect(status.result["targetApp"] == .null)
     }
 
-    @Test func listOffersReadOnlyHints() throws {
-        let list = try #require(handler.handle(message: ["jsonrpc": "2.0", "id": 1, "method": "tools/list"]))
+    @Test func getNoteIncludesEveryRecordedAttribute() async throws {
+        let element = AXElementInfo(
+            role: "AXButton", identifier: nil, title: "Save", value: nil, frame: .zero, hierarchyPath: [],
+            element: AXUIElementCreateSystemWide()
+        )
+        let note = store.addAnnotation(
+            text: "Fix", for: element, allAttributes: ["AXEnabled": "true"], appName: "Example", bundleIdentifier: "com.example.app"
+        )
+        let detail = try await call("get_note", ["id": .string(note.id.uuidString)])
+        #expect(detail.result["note"]?["screenText"]?["allAttributes"]?["AXEnabled"] == "true")
+    }
+
+    @Test func anUnfinishedSearchSaysSo() {
+        func json(_ ending: ElementFindResult.Ending) -> AgentLinkToolResult {
+            AgentLinkTools.findResult(ElementFindResult(matches: [], examined: 1200, ending: ending), limit: 10)
+        }
+        #expect(json(.finished).structured["searchedWholeApp"] == true)
+        #expect(json(.finished).structured["searchNote"] == nil)
+        for ending in [ElementFindResult.Ending.limitReached, .outOfTime, .tooManyElements] {
+            #expect(json(ending).isError == false)
+            #expect(json(ending).structured["searchedWholeApp"] == false)
+            #expect(json(ending).structured["searchNote"]?.stringValue?.isEmpty == false)
+        }
+        // Nothing found because the app never answered isn't "nothing there"
+        #expect(json(.notResponding).isError)
+    }
+
+    @Test func listOffersReadOnlyHints() async throws {
+        let list = try #require(await handler.handle(message: ["jsonrpc": "2.0", "id": 1, "method": "tools/list"]))
         guard case .array(let tools)? = list["result"]?["tools"] else {
             Issue.record("No tools listed")
             return

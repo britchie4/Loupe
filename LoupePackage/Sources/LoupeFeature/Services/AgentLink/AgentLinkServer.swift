@@ -23,6 +23,8 @@ public final class AgentLinkServer {
 
     @ObservationIgnored private var socketServer: AgentLinkSocketServer?
     @ObservationIgnored private var agentNames: [AgentLinkSocketServer.ConnectionID: String] = [:]
+    /// Each agent's latest request, so its next one waits its turn
+    @ObservationIgnored private var latestRequests: [AgentLinkSocketServer.ConnectionID: Task<Void, Never>] = [:]
     @ObservationIgnored private let handler = MCPHandler(tools: [])
     @ObservationIgnored private let socketPath: String
 
@@ -48,17 +50,10 @@ public final class AgentLinkServer {
         let server = AgentLinkSocketServer(path: socketPath)
 
         server.onLine = { [weak self, weak server] id, line in
-            // Handle on the main actor in arrival order, then reply on the socket queue
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, let server else { return }
-                    self.handler.onClientIdentified = { [weak self] name in
-                        self?.agentNames[id] = name
-                        self?.refreshAgents()
-                    }
-                    if let reply = self.handler.handle(line: line) {
-                        server.send(reply, to: id)
-                    }
+                    self.receive(line, from: id, on: server)
                 }
             }
         }
@@ -70,6 +65,7 @@ public final class AgentLinkServer {
                         self.agentNames[id] = self.agentNames[id] ?? "Agent"
                     } else {
                         self.agentNames[id] = nil
+                        self.latestRequests[id] = nil
                     }
                     self.refreshAgents()
                 }
@@ -91,10 +87,28 @@ public final class AgentLinkServer {
         }
     }
 
+    /// Answer one agent's requests in the order they arrive, so a list never misses the update
+    /// just before it. Agents don't wait for each other: one agent's long search of the
+    /// inspected app leaves the rest, and Loupe itself, free to carry on.
+    private func receive(_ line: Data, from id: AgentLinkSocketServer.ConnectionID, on server: AgentLinkSocketServer) {
+        let previous = latestRequests[id]
+        latestRequests[id] = Task { [weak self] in
+            await previous?.value
+            let reply = await self?.handler.handle(line: line) { [weak self] name in
+                // The agent may have disconnected while its request waited
+                guard let self, self.agentNames[id] != nil else { return }
+                self.agentNames[id] = name
+                self.refreshAgents()
+            }
+            if let reply { server.send(reply, to: id) }
+        }
+    }
+
     public func stop() {
         socketServer?.stop()
         socketServer = nil
         agentNames = [:]
+        latestRequests = [:]
         refreshAgents()
         status = .off
     }

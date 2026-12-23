@@ -183,12 +183,13 @@ enum MenuBarNoteGrouping {
 
     /// The app's menu bar icons right now. Reads only.
     static func icons(of app: AXUIElement) -> [MenuBarItemIcon] {
-        guard let extras = AXRead.element(app, "AXExtrasMenuBar") else { return [] }
-        return AXRead.children(of: extras).compactMap { item in
-            guard let frame = AXRead.frame(item), !frame.isEmpty else { return nil }
+        let reader = AXReader()
+        guard let extras = reader.element(app, "AXExtrasMenuBar") else { return [] }
+        return reader.children(of: extras).compactMap { item in
+            guard let frame = reader.frame(item), !frame.isEmpty else { return nil }
             let name = ElementKind.accessibleName(
-                title: AXRead.string(item, kAXTitleAttribute),
-                description: AXRead.string(item, kAXDescriptionAttribute)
+                title: reader.string(item, kAXTitleAttribute),
+                description: reader.string(item, kAXDescriptionAttribute)
             )
             return MenuBarItemIcon(name: name, frame: frame)
         }

@@ -26,7 +26,8 @@ public struct AgentLinkTool {
     public let inputSchema: JSONValue
     /// Read-only tools never change notes or the inspected app
     public let readOnly: Bool
-    public let run: @MainActor (JSONValue) -> AgentLinkToolResult
+    /// Tools that look at the inspected app wait for its answer without holding Loupe up
+    public let run: @MainActor (JSONValue) async -> AgentLinkToolResult
 
     public init(
         name: String,
@@ -34,7 +35,7 @@ public struct AgentLinkTool {
         description: String,
         inputSchema: JSONValue = ["type": "object", "properties": [:]],
         readOnly: Bool,
-        run: @escaping @MainActor (JSONValue) -> AgentLinkToolResult
+        run: @escaping @MainActor (JSONValue) async -> AgentLinkToolResult
     ) {
         self.name = name
         self.title = title
@@ -98,8 +99,6 @@ public final class MCPHandler {
 
     public var tools: [AgentLinkTool]
     public var skills: [AgentSkill]
-    /// Called when an agent introduces itself, with its display name
-    public var onClientIdentified: ((String) -> Void)?
 
     public init(tools: [AgentLinkTool], skills: [AgentSkill] = AgentSkill.bundled) {
         self.tools = tools
@@ -107,14 +106,15 @@ public final class MCPHandler {
     }
 
     /// Handle one incoming line. Returns the line to send back, or nil for notifications.
-    public func handle(line: Data) -> Data? {
+    /// - Parameter onClientIdentified: Called when the agent introduces itself, with its display name
+    public func handle(line: Data, onClientIdentified: ((String) -> Void)? = nil) async -> Data? {
         guard let message = try? JSONValue.parse(line) else {
             return Self.errorResponse(id: .null, code: -32700, message: "Parse error").lineData()
         }
-        return handle(message: message)?.lineData()
+        return await handle(message: message, onClientIdentified: onClientIdentified)?.lineData()
     }
 
-    func handle(message: JSONValue) -> JSONValue? {
+    func handle(message: JSONValue, onClientIdentified: ((String) -> Void)? = nil) async -> JSONValue? {
         guard case .object = message, let method = message["method"]?.stringValue else {
             // Responses to requests Loupe never sends, or malformed messages without an id, need no answer
             if let id = message["id"], message["method"] == nil, message["result"] == nil, message["error"] == nil {
@@ -148,13 +148,16 @@ public final class MCPHandler {
                 "instructions": .string(Self.serverInstructions),
             ])
         case "initialize":
+            if let name = Self.displayName(params["clientInfo"]) {
+                onClientIdentified?(name)
+            }
             outcome = .complete(initializeResult(params: params))
         case "ping":
             outcome = .complete([:])
         case "tools/list":
             outcome = .cacheable(["tools": .array(tools.map(\.listing))])
         case "tools/call":
-            outcome = callTool(params: params)
+            outcome = await callTool(params: params)
         case "resources/list":
             // Skill files are reached through skills/list, so the general listing stays empty
             outcome = .cacheable(["resources": []])
@@ -193,10 +196,6 @@ public final class MCPHandler {
         let version = requested.flatMap { Self.supportedProtocolVersions.contains($0) ? $0 : nil }
             ?? Self.supportedProtocolVersions[0]
 
-        if let name = Self.displayName(params["clientInfo"]) {
-            onClientIdentified?(name)
-        }
-
         return [
             "protocolVersion": .string(version),
             "capabilities": Self.capabilities,
@@ -205,7 +204,7 @@ public final class MCPHandler {
         ]
     }
 
-    private func callTool(params: JSONValue) -> Outcome {
+    private func callTool(params: JSONValue) async -> Outcome {
         guard let name = params["name"]?.stringValue else {
             return .failure(code: -32602, message: "Missing tool name")
         }
@@ -213,7 +212,7 @@ public final class MCPHandler {
             return .failure(code: -32602, message: "Unknown tool: \(name)")
         }
 
-        let result = tool.run(params["arguments"] ?? [:])
+        let result = await tool.run(params["arguments"] ?? [:])
         let text = String(decoding: result.structured.lineData().dropLast(), as: UTF8.self)
         return .complete([
             "content": [["type": "text", "text": .string(text)]],

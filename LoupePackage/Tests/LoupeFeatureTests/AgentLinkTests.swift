@@ -13,59 +13,75 @@ struct MCPHandlerTests {
         ])
     }
 
-    private func reply(_ handler: MCPHandler, _ json: String) throws -> JSONValue? {
-        guard let data = handler.handle(line: Data(json.utf8)) else { return nil }
+    private func reply(_ handler: MCPHandler, _ json: String, onAgent: ((String) -> Void)? = nil) async throws -> JSONValue? {
+        guard let data = await handler.handle(line: Data(json.utf8), onClientIdentified: onAgent) else { return nil }
         #expect(data.last == 0x0A)
         #expect(data.dropLast().contains(0x0A) == false)
         return try JSONValue.parse(data)
     }
 
-    @Test func initializeAgreesOnVersionAndNamesTheAgent() throws {
+    @Test func initializeAgreesOnVersionAndNamesTheAgent() async throws {
         let handler = handler()
         var agent: String?
-        handler.onClientIdentified = { agent = $0 }
 
-        let response = try #require(try reply(handler, #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","title":"Claude Code"}}}"#))
+        let response = try #require(try await reply(handler, #"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"claude-code","title":"Claude Code"}}}"#, onAgent: { agent = $0 }))
         #expect(response["id"] == 1)
         #expect(response["result"]?["protocolVersion"] == "2025-06-18")
         #expect(response["result"]?["serverInfo"]?["name"] == "loupe")
         #expect(agent == "Claude Code")
     }
 
-    @Test func unknownVersionGetsTheNewest() throws {
-        let response = try #require(try reply(handler(), #"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#))
+    @Test func unknownVersionGetsTheNewest() async throws {
+        let response = try #require(try await reply(handler(), #"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#))
         #expect(response["result"]?["protocolVersion"]?.stringValue == MCPHandler.supportedProtocolVersions[0])
     }
 
-    @Test func listsAndCallsTools() throws {
+    @Test func listsAndCallsTools() async throws {
         let handler = handler()
-        let list = try #require(try reply(handler, #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
+        let list = try #require(try await reply(handler, #"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#))
         #expect(list["result"]?["tools"] == [[
             "name": "echo", "title": "Echo", "description": "Echo back",
             "inputSchema": ["type": "object", "properties": [:]],
             "annotations": ["readOnlyHint": true, "openWorldHint": false],
         ]])
 
-        let call = try #require(try reply(handler, #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}"#))
+        let call = try #require(try await reply(handler, #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo","arguments":{"text":"hi"}}}"#))
         #expect(call["result"]?["structuredContent"] == ["got": "hi"])
         #expect(call["result"]?["isError"] == false)
         #expect(call["result"]?["content"]?.isTextContent == true)
     }
 
-    @Test func errorsAreReported() throws {
+    @Test func errorsAreReported() async throws {
         let handler = handler()
-        let unknownTool = try #require(try reply(handler, #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope"}}"#))
+        let unknownTool = try #require(try await reply(handler, #"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope"}}"#))
         #expect(unknownTool["error"]?["code"] == -32602)
 
-        let unknownMethod = try #require(try reply(handler, #"{"jsonrpc":"2.0","id":5,"method":"prompts/list"}"#))
+        let unknownMethod = try #require(try await reply(handler, #"{"jsonrpc":"2.0","id":5,"method":"prompts/list"}"#))
         #expect(unknownMethod["error"]?["code"] == -32601)
 
-        let garbage = try #require(try reply(handler, "not json"))
+        let garbage = try #require(try await reply(handler, "not json"))
         #expect(garbage["error"]?["code"] == -32700)
     }
 
-    @Test func notificationsGetNoReply() throws {
-        #expect(try reply(handler(), #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == nil)
+    /// While one agent's tool waits on the inspected app, Loupe keeps answering
+    @Test func aWaitingToolDoesNotHoldUpOthers() async throws {
+        let (gate, open) = AsyncStream<Void>.makeStream()
+        let handler = MCPHandler(tools: [
+            AgentLinkTool(name: "slow", title: "Slow", description: "Waits", readOnly: true) { _ in
+                for await _ in gate { break }
+                return AgentLinkToolResult(["done": true])
+            }
+        ])
+        let slow = Task { try await reply(handler, #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow"}}"#) }
+        await Task.yield()
+        let ping = try await reply(handler, #"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+        #expect(ping?["id"] == 2)
+        open.yield()
+        #expect(try await slow.value?["result"]?["structuredContent"] == ["done": true])
+    }
+
+    @Test func notificationsGetNoReply() async throws {
+        #expect(try await reply(handler(), #"{"jsonrpc":"2.0","method":"notifications/initialized"}"#) == nil)
     }
 }
 

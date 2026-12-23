@@ -391,7 +391,7 @@ public struct PracticeModel: Equatable, Sendable {
     /// The agent's latest message asks something
     public var agentAskedQuestion: Bool {
         guard let last = messages.last, last.author == .agent else { return false }
-        return last.text.contains("?")
+        return AgentQuestion.isAsked(in: last.text)
     }
 
     /// The status shown in the note window's header, in the real note window's own words
