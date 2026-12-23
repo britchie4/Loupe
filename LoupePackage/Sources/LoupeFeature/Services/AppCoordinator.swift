@@ -114,6 +114,10 @@ public final class AppCoordinator {
             self?.clearAnnotations()
         }
 
+        floatingToolbar.onUndoClear = { [weak self] in
+            self?.annotationStore.undoClear()
+        }
+
         floatingToolbar.onAppSelected = { [weak self] app in
             self?.selectedApp = app
         }
@@ -231,22 +235,26 @@ public final class AppCoordinator {
         guard let app = selectedApp else { return }
 
         let settings = floatingToolbar.settings
+        // Done and dismissed notes need no more work, so leave them out
+        let notes = annotationStore.annotations.filter { $0.status.isOpen }
 
-        // Generate markdown with selected settings
-        let markdown = feedbackGenerator.generateMarkdown(
-            // Done and dismissed notes need no more work, so leave them out
-            annotations: annotationStore.annotations.filter { $0.status.isOpen },
-            appName: app.name,
-            bundleIdentifier: app.bundleIdentifier,
-            windowTitle: inspector.getTargetWindowTitle(),
-            settings: settings
-        )
+        Task {
+            // Generate markdown with selected settings. The title takes a quarter of a second at
+            // most: a busy app's notes are copied without it.
+            let markdown = feedbackGenerator.generateMarkdown(
+                annotations: notes,
+                appName: app.name,
+                bundleIdentifier: app.bundleIdentifier,
+                windowTitle: await inspector.readTargetWindowTitle(),
+                settings: settings
+            )
 
-        // Copy to clipboard
-        richClipboard.copyText(markdown)
+            // Copy to clipboard
+            richClipboard.copyText(markdown)
+        }
     }
 
-    /// Clear all annotations
+    /// Clear the selected app's notes. The toolbar offers Undo afterwards.
     public func clearAnnotations() {
         annotationStore.clear()
         floatingToolbar.refreshContent()
@@ -471,7 +479,7 @@ public final class AppCoordinator {
                     NSApp.yieldActivation(to: running)
                     running.activate(from: .current, options: [])
                 }
-                inspector.bringAppToFront(pid: app.id)
+                await inspector.bringAppToFront(pid: app.id)
             }
             try? await Task.sleep(for: .milliseconds(100))
         }

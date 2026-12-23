@@ -31,6 +31,7 @@ public final class FloatingToolbarWindowController: NSWindowController, Observab
     public var onCollapse: (() -> Void)?
     public var onCopyFeedback: (() -> Void)?
     public var onClearAnnotations: (() -> Void)?
+    public var onUndoClear: (() -> Void)?
     public var onAppSelected: ((TargetApp?) -> Void)?
     public var onRefreshApps: (() -> Void)?
     public var onCheckForUpdates: (() -> Void)?
@@ -74,6 +75,10 @@ public final class FloatingToolbarWindowController: NSWindowController, Observab
 
     /// Published annotation count for reactive updates
     @Published private(set) var annotationCount: Int = 0
+    /// How many notes Clear just removed, while they can still be brought back
+    @Published private(set) var undoableClearCount: Int = 0
+    /// Undo takes Clear's place, so the second click of a double-click on Clear would land on it
+    private var undoReadyAt = Date.distantPast
 
     /// Settings for output format and naming style
     public let settings = LoupeSettings()
@@ -136,6 +141,21 @@ public final class FloatingToolbarWindowController: NSWindowController, Observab
             .map { $0.filter { $0.status.isOpen }.count }
             .receive(on: RunLoop.main)
             .assign(to: &$annotationCount)
+
+        undoableClearCount = store.undoableClearCount
+        store.$undoableClearCount
+            .receive(on: RunLoop.main)
+            .assign(to: &$undoableClearCount)
+    }
+
+    fileprivate func clearNotes() {
+        undoReadyAt = Date(timeIntervalSinceNow: NSEvent.doubleClickInterval)
+        onClearAnnotations?()
+    }
+
+    fileprivate func undoClear() {
+        guard Date() >= undoReadyAt else { return }
+        onUndoClear?()
     }
 
     // MARK: - Setup
@@ -448,6 +468,7 @@ private struct FloatingToolbarHostView: View {
             availableApps: controller.availableApps,
             showCopySuccess: controller.showCopySuccess,
             annotationCount: controller.annotationCount,
+            undoableClearCount: controller.undoableClearCount,
             settings: controller.settings,
             onCopyFeedback: {
                 controller.onCopyFeedback?()
@@ -458,7 +479,10 @@ private struct FloatingToolbarHostView: View {
                 }
             },
             onClearAnnotations: {
-                controller.onClearAnnotations?()
+                controller.clearNotes()
+            },
+            onUndoClear: {
+                controller.undoClear()
             },
             onRefreshApps: {
                 controller.onRefreshApps?()

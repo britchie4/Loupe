@@ -46,8 +46,32 @@ public final class OverlayWindowController: NSWindowController {
     private let settings: LoupeSettings
     /// Finds where notes' elements are now, so badges follow elements that moved
     private let noteLocator: NoteLocator?
+    /// Runs once per display frame, only while something is moving (see `updateTrackingSpeed`)
     private var displayLink: CVDisplayLink?
     private let overlayState = OverlayState()
+
+    // MARK: Following the window
+
+    /// The app's window as last read (AX coordinates). While the app isn't answering, this is
+    /// where the window was.
+    private var appWindowFrame: CGRect?
+    private var isReadingWindowFrame = false
+    /// What the overlay window was last placed over, and where that put it
+    private var placement: (target: CGRect, overlay: NSRect)?
+    /// Follow every display frame until then, since the window moved a moment ago
+    private var smoothTrackingEnd = Date.distantPast
+    /// How long after the window last moved Loupe keeps following it every frame
+    private static let smoothTrackingTail: TimeInterval = 1
+
+    // MARK: Reading what's under the pointer
+
+    /// Where to read next (AX coordinates). Moves that arrive during a read replace each other,
+    /// so a slow app gets one question at a time, always about the latest spot.
+    private var pointToRead: CGPoint?
+    private var isReadingElement = false
+    /// The pointer is over the app, so what a read finds should be highlighted
+    private var isPointerOverApp = false
+    private var isClosed = false
 
     /// Local event monitor for capturing mouse clicks at the application level
     private var clickMonitor: Any?
@@ -65,8 +89,7 @@ public final class OverlayWindowController: NSWindowController {
             } else {
                 removeClickMonitor()
                 // Clear highlight and hide label when deactivating
-                overlayState.highlightFrame = nil
-                elementLabelController.hide()
+                clearHighlight()
             }
         }
     }
@@ -107,8 +130,20 @@ public final class OverlayWindowController: NSWindowController {
     /// Open a note's window from outside the overlay, for example from a notification.
     /// Does nothing while another note window is open.
     public func showNote(id: UUID) {
-        updateWindowFrame()
-        openNote(id: id)
+        Task { [weak self] in
+            guard let self else { return }
+            // Place the overlay first, so the note opens where its element is now
+            if self.menuSurface == nil, !self.appIsMenuBarOnly {
+                self.didReadWindowFrame(await self.inspector.readTargetWindowFrame())
+            }
+            // As inspecting starts, the menu bar icons haven't been read yet
+            if self.menuBarIcons.isEmpty, let note = self.annotationStore.note(id: id), self.isInDropdown(note),
+               let app = self.inspector.quickTargetAppElement.map(UncheckedElement.init) {
+                self.menuBarIcons = await AXWork.run { MenuBarNoteGrouping.icons(of: app.element) }
+            }
+            guard !self.isClosed else { return }
+            self.openNote(id: id)
+        }
     }
 
     /// Callback triggered when user presses Escape to collapse the toolbar
@@ -121,6 +156,9 @@ public final class OverlayWindowController: NSWindowController {
 
     /// Guards against double-processing when click handling is deferred
     private var isPendingPopoverClick = false
+
+    /// What the note being written keeps about its element, once it has been read
+    private var newNoteContext: (elementID: UUID, context: AccessibilityInspector.NoteContext)?
 
     /// Container view that wraps NSHostingView (unflipped, for correct popover positioning)
     private var containerView: NSView?
@@ -153,6 +191,8 @@ public final class OverlayWindowController: NSWindowController {
     /// Notes confirmed to be on the open menu's items. Other menus' notes can sit at the same
     /// spot (neighbouring menu bar icons, a closed submenu), so a matching frame isn't enough.
     private var notesInOpenMenu: Set<UUID> = []
+    /// Counts the checks for them, so a slow one can't overwrite a newer one's answer
+    private var menuNotesCheck = 0
     /// Whether the app lives only in the menu bar, read again as Loupe checks for menus, since
     /// apps can gain a Dock icon (say, while their Settings window is open) and lose it again
     private var appIsMenuBarOnly: Bool
@@ -196,16 +236,15 @@ public final class OverlayWindowController: NSWindowController {
         super.init(window: window)
 
         setupOverlayContent()
-        updateWindowFrame()
-        startTracking()
+        followTarget()
+        setupTracking()
         setupWorkspaceObservers()
         startSurfaceTracking()
         stopKey.onPress = { [weak self] in
             self?.onRequestCollapse?()
         }
         menuNoteKey.onPress = { [weak self] in
-            // Nothing of the inspected app under the pointer
-            if self?.captureUnderPointer() != true { NSSound.beep() }
+            self?.captureUnderPointer()
         }
 
         notesSubscription = annotationStore.$annotations
@@ -347,17 +386,13 @@ public final class OverlayWindowController: NSWindowController {
         self.containerView = container
     }
 
-    private func startTracking() {
-        // Use CVDisplayLink for frame-perfect synchronization with display refresh
+    /// Make the display link that follows a moving window. It stays stopped until something moves.
+    private func setupTracking() {
+        // Use CVDisplayLink for frame-perfect synchronization with display refresh.
+        // Without one, the overlay still follows at the pace of the menu checks.
         var link: CVDisplayLink?
         CVDisplayLinkCreateWithActiveCGDisplays(&link)
-
-        guard let displayLink = link else {
-            // Fallback to timer if CVDisplayLink creation fails
-            startTimerTracking()
-            return
-        }
-
+        guard let displayLink = link else { return }
         self.displayLink = displayLink
 
         // Create context to pass self reference to C callback
@@ -376,28 +411,47 @@ public final class OverlayWindowController: NSWindowController {
 
         let contextPointer = Unmanaged.passUnretained(displayLinkContext!).toOpaque()
         CVDisplayLinkSetOutputCallback(displayLink, callback, contextPointer)
-        CVDisplayLinkStart(displayLink)
     }
 
-    /// Fallback timer-based tracking if CVDisplayLink fails
-    private func startTimerTracking() {
-        Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.frameTick()
-            }
+    /// Follow every display frame only while it matters: the mouse button is down (a window may
+    /// be being dragged), the window moved a moment ago, or a menu is open. The rest of the time
+    /// the checks for menus, a few times a second, keep the overlay in place, so Loupe and the
+    /// inspected app both rest.
+    private func updateTrackingSpeed() {
+        guard let displayLink else { return }
+        let wantsEveryFrame = Self.followsEveryFrame(
+            isMenuOpen: menuSurface != nil,
+            isMouseButtonDown: NSEvent.pressedMouseButtons != 0,
+            smoothTrackingEnd: smoothTrackingEnd,
+            now: Date()
+        )
+        guard wantsEveryFrame != CVDisplayLinkIsRunning(displayLink) else { return }
+        if wantsEveryFrame {
+            CVDisplayLinkStart(displayLink)
+        } else {
+            CVDisplayLinkStop(displayLink)
         }
     }
 
-    /// Once per display frame: follow the window or open menu, and while a menu is open (when
-    /// the overlay gets no mouse events) follow the pointer
+    nonisolated static func followsEveryFrame(
+        isMenuOpen: Bool,
+        isMouseButtonDown: Bool,
+        smoothTrackingEnd: Date,
+        now: Date
+    ) -> Bool {
+        isMenuOpen || isMouseButtonDown || now < smoothTrackingEnd
+    }
+
+    /// Once per display frame, while something is moving: follow the window or open menu, and
+    /// while a menu is open (when the overlay gets no mouse events) follow the pointer
     private func frameTick() {
-        updateWindowFrame()
+        guard !isClosed else { return }
+        followTarget()
         guard let surface = menuSurface else { return }
         let location = NSEvent.mouseLocation
         guard location != lastPointerLocation else { return }
         lastPointerLocation = location
         handleMouseMoved(location)
-
         let isOver = surface.frame.contains(CGPoint(x: location.x, y: NSScreen.primaryScreenHeight - location.y))
         if isOver != isPointerOverMenu {
             isPointerOverMenu = isOver
@@ -430,21 +484,19 @@ public final class OverlayWindowController: NSWindowController {
                 // Target app became active - show overlay
                 Task { @MainActor in
                     self?.window?.orderFront(nil)
-                    self?.updateWindowFrame()
+                    self?.followTarget()
                 }
             } else if app.processIdentifier == loupePid {
                 // Loupe itself became active - clear highlights but keep overlay window visible
                 // This prevents highlighting Loupe's own UI elements while allowing
                 // users to interact with Loupe's main window
                 Task { @MainActor in
-                    self?.overlayState.highlightFrame = nil
-                    self?.elementLabelController.hide()
+                    self?.clearHighlight()
                 }
             } else {
                 // Some other app (not target, not Loupe) became active - hide everything
                 Task { @MainActor in
-                    self?.overlayState.highlightFrame = nil
-                    self?.elementLabelController.hide()
+                    self?.clearHighlight()
                     self?.popoverController.dismiss(animated: false)
                     self?.window?.orderOut(nil)
                 }
@@ -471,32 +523,48 @@ public final class OverlayWindowController: NSWindowController {
         ].map { local.addObserver(forName: $0, object: nil, queue: .main, using: refresh) }
     }
 
-    private func updateWindowFrame() {
-        // An open menu or dropdown, else the app's window. A menu-bar-only app has no window,
-        // so with its menus closed the overlay steps aside, where it can't catch any clicks.
-        guard let targetFrame = menuSurface?.frame
-                ?? (appIsMenuBarOnly ? nil : inspector.getTargetWindowFrame()) else {
-            if appIsMenuBarOnly, window?.isVisible == true {
-                window?.orderOut(nil)
+    /// Keep the overlay over an open menu or dropdown, else over the app's window. The window's
+    /// frame is read off the main thread, one read at a time, so an app that isn't answering
+    /// leaves the overlay where it was rather than freezing Loupe.
+    private func followTarget() {
+        guard !isClosed else { return }
+        if let menuSurface {
+            place(over: menuSurface.frame)
+        } else if appIsMenuBarOnly {
+            // A menu-bar-only app has no window, so with its menus closed the overlay steps
+            // aside, where it can't catch any clicks
+            if window?.isVisible == true { window?.orderOut(nil) }
+        } else if !isReadingWindowFrame {
+            isReadingWindowFrame = true
+            Task { [weak self, inspector] in
+                let frame = await inspector.readTargetWindowFrame()
+                self?.isReadingWindowFrame = false
+                self?.didReadWindowFrame(frame)
             }
-            return
         }
+    }
 
-        // Convert from AX coordinate system (origin at top-left of primary screen)
-        // to AppKit coordinate system (origin at bottom-left)
-        let screenHeight = NSScreen.primaryScreenHeight
-        guard screenHeight > 0 else { return }
+    private func didReadWindowFrame(_ frame: CGRect?) {
+        // A menu may have opened, or inspecting stopped, while the app was answering
+        guard !isClosed, let frame else { return }
+        if appWindowFrame != frame {
+            appWindowFrame = frame
+            smoothTrackingEnd = Date(timeIntervalSinceNow: Self.smoothTrackingTail)
+            updateTrackingSpeed()
+        }
+        guard menuSurface == nil, !appIsMenuBarOnly else { return }
+        place(over: frame)
+    }
 
-        let appKitFrame = NSRect(
-            x: targetFrame.origin.x,
-            y: screenHeight - targetFrame.origin.y - targetFrame.height,
-            width: targetFrame.width,
-            height: targetFrame.height
-        )
-
-        window?.setFrame(appKitFrame, display: true)
-
-        // Update annotation badge positions for rendering
+    /// Put the overlay window over a frame in AX coordinates, if it isn't there already
+    private func place(over targetFrame: CGRect) {
+        guard let window, let appKitFrame = convertAXFrameToScreen(targetFrame) else { return }
+        // Compare where the window ended up too: macOS may adjust a frame, or move the window
+        // itself when displays change
+        if placement?.target != targetFrame || placement?.overlay != window.frame {
+            window.setFrame(appKitFrame, display: true)
+            placement = (targetFrame, window.frame)
+        }
         updateAnnotationBadges()
     }
 
@@ -548,7 +616,7 @@ public final class OverlayWindowController: NSWindowController {
 
     /// Force a refresh of annotation badge positions (call after window is fully shown)
     public func refreshAnnotationBadges() {
-        updateWindowFrame()
+        followTarget()
     }
 
     /// Update cached annotation badge positions in local coordinates
@@ -556,7 +624,7 @@ public final class OverlayWindowController: NSWindowController {
         // Notes inside menus show only while their menu is open; window notes only while none is
         let surface = menuSurface
         // Menu notes stay where they were made, so only window notes need the window's frame
-        let currentWindowFrame = surface == nil ? inspector.getTargetWindowFrame() : nil
+        let currentWindowFrame = surface == nil ? appWindowFrame : nil
         let placed: [(annotation: Annotation, elementFrame: CGRect, corner: CGPoint)] = annotationStore.annotations.compactMap { annotation in
             guard isInDropdown(annotation) == (surface != nil) else {
                 return nil
@@ -574,7 +642,7 @@ public final class OverlayWindowController: NSWindowController {
         // Notes on the same element would all land on that one corner, hiding all but one
         let positions = Self.spreadBadgePositions(placed.map(\.corner))
 
-        overlayState.annotationBadges = zip(placed, positions).map { item, badgePosition in
+        let badges = zip(placed, positions).map { item, badgePosition in
             let (annotation, elementFrame, _) = item
             return AnnotationBadge(
                 id: annotation.id,
@@ -589,8 +657,10 @@ public final class OverlayWindowController: NSWindowController {
                 openHint: surface != nil ? Self.menuOpenHint : Self.clickToOpenHint
             )
         }
+        // Runs several times a second, so redraw only when a badge actually changed
+        if badges != overlayState.annotationBadges { overlayState.annotationBadges = badges }
         // Keep an open note window's "can't find this element" line in step with its badge
-        popoverController.elementsMissingDidChange(Set(overlayState.annotationBadges.filter(\.isElementMissing).map(\.id)))
+        popoverController.elementsMissingDidChange(Set(badges.filter(\.isElementMissing).map(\.id)))
     }
 
     /// Give every badge its own spot when several notes share an element. Badges arrive oldest
@@ -679,98 +749,91 @@ public final class OverlayWindowController: NSWindowController {
         // Block hover highlighting while popover is active (modal state)
         guard !isPopoverActive else { return }
 
-        // Block hover highlighting when mouse is over an exclusion zone (e.g., toolbar)
-        if isLocationInExclusionZone(screenLocation) {
-            overlayState.highlightFrame = nil
-            overlayState.hoveredBadgeIndex = nil
-            elementLabelController.hide()
-            return
+        if let point = updateHover(at: screenLocation) {
+            isPointerOverApp = true
+            readElement(at: point)
+        } else {
+            clearHighlight()
         }
+    }
+
+    /// Work out what the pointer is over, without asking the inspected app anything, and note
+    /// the badge under it if there is one
+    /// - Returns: Where to read the app's element (AX coordinates), or nil when the pointer is
+    ///   over a badge, Loupe's toolbar, another app or nothing
+    private func updateHover(at screenLocation: NSPoint) -> CGPoint? {
+        overlayState.hoveredBadgeIndex = nil
+
+        // Not over an exclusion zone (e.g., toolbar)
+        guard !isLocationInExclusionZone(screenLocation) else { return nil }
 
         // screenLocation is already in screen coordinates (bottom-left origin)
         // from NSEvent.mouseLocation - no window conversion needed
 
-        // Only process mouse moves if the mouse is within our overlay window
-        // (which is sized to match the target app's window)
-        guard let window = window else { return }
-
-        if !window.frame.contains(screenLocation) {
-            // Mouse is outside the target app's window - clear highlight
-            overlayState.highlightFrame = nil
-            overlayState.hoveredBadgeIndex = nil
-            elementLabelController.hide()
-            return
-        }
-
-        // Block hover highlighting if the target app's window is NOT the frontmost
-        // window at this position (i.e., another app's window is covering it)
-        if !isTargetAppWindowFrontmostAt(screenLocation) {
-            overlayState.highlightFrame = nil
-            overlayState.hoveredBadgeIndex = nil
-            elementLabelController.hide()
-            return
-        }
-
-        // Convert screen location to local coordinates for badge hit testing
-        let localLocation = convertScreenToLocal(screenLocation)
+        // Only within our overlay window (which is sized to match the target app's window),
+        // and only where no other app's window is covering it
+        guard let window, window.frame.contains(screenLocation),
+              isTargetAppWindowFrontmostAt(screenLocation) else { return nil }
 
         // Check if hovering over any badge
-        overlayState.hoveredBadgeIndex = nil
-
-        if let localPoint = localLocation {
-            // Later badges are drawn on top, so where two overlap the top one wins
-            for (index, badge) in overlayState.annotationBadges.enumerated().reversed() {
-                if badge.hitTestRect.contains(localPoint) {
-                    overlayState.hoveredBadgeIndex = index
-                    break
-                }
-            }
-        }
-
-        // If hovering over a badge, don't show element highlight
-        if overlayState.hoveredBadgeIndex != nil {
-            overlayState.highlightFrame = nil
-            elementLabelController.hide()
-            return
+        if let localPoint = convertScreenToLocal(screenLocation),
+           // Later badges are drawn on top, so where two overlap the top one wins
+           let index = overlayState.annotationBadges.lastIndex(where: { $0.hitTestRect.contains(localPoint) }) {
+            overlayState.hoveredBadgeIndex = index
+            return nil
         }
 
         // Convert to AX coordinate system (flip Y using primary screen height)
         let primaryHeight = NSScreen.primaryScreenHeight
-        guard primaryHeight > 0 else {
-            print("[Loupe] handleMouseMoved: no primary screen")
+        guard primaryHeight > 0 else { return nil }
+        return CGPoint(x: screenLocation.x, y: primaryHeight - screenLocation.y)
+    }
+
+    /// Read the element at a point off the main thread, then highlight it
+    private func readElement(at point: CGPoint) {
+        pointToRead = point
+        guard !isReadingElement else { return }
+        isReadingElement = true
+        Task { [weak self, inspector] in
+            while let point = self?.pointToRead {
+                self?.pointToRead = nil
+                let reading = await inspector.readElement(at: point)
+                self?.showHighlight(for: reading.element)
+            }
+            self?.isReadingElement = false
+        }
+    }
+
+    /// Highlight the element under the pointer and show its name beside it
+    private func showHighlight(for element: AXElementInfo?) {
+        // The pointer may have left the app, or a note window opened, while it was being read
+        guard !isClosed, isPointerOverApp, !isPopoverActive else { return }
+        inspector.setCurrentElement(element)
+        guard let element else {
+            overlayState.highlightFrame = nil
+            elementLabelController.hide()
             return
         }
 
-        let axPoint = CGPoint(
-            x: screenLocation.x,
-            y: primaryHeight - screenLocation.y
-        )
-
-        // Query the accessibility element at this position
-        inspector.updateElementAtPosition(axPoint)
-
-        // Update highlight frame using shared coordinate conversion
-        if let element = inspector.currentElement {
-            let localFrame = convertAXFrameToLocal(element.frame)
-            overlayState.highlightFrame = localFrame
-
-            // Debug: Log highlight positioning (disabled - too noisy)
-            // print("[Loupe] HIGHLIGHT: element.frame(AX)=\(element.frame) → localFrame=\(String(describing: localFrame))")
-
-            // Show element label near the element (convert AX frame to screen coordinates)
-            if let screenFrame = convertAXFrameToScreen(element.frame) {
-                elementLabelController.show(
-                    for: element,
-                    highlightFrame: screenFrame,
-                    namingStyle: settings.namingStyle,
-                    // In a menu a click chooses the item, so say how to add a note instead
-                    hint: menuSurface != nil ? Self.menuNoteHint : nil
-                )
-            }
-        } else {
-            overlayState.highlightFrame = nil
-            elementLabelController.hide()
+        overlayState.highlightFrame = convertAXFrameToLocal(element.frame)
+        // Show element label near the element (convert AX frame to screen coordinates)
+        if let screenFrame = convertAXFrameToScreen(element.frame) {
+            elementLabelController.show(
+                for: element,
+                highlightFrame: screenFrame,
+                namingStyle: settings.namingStyle,
+                // In a menu a click chooses the item, so say how to add a note instead
+                hint: menuSurface != nil ? Self.menuNoteHint : nil
+            )
         }
+    }
+
+    /// Take the highlight and its label down, and ignore any read still on its way
+    private func clearHighlight() {
+        isPointerOverApp = false
+        pointToRead = nil
+        overlayState.highlightFrame = nil
+        elementLabelController.hide()
     }
 
     /// Convert screen coordinates (AppKit, bottom-left origin) to local overlay coordinates (top-left origin)
@@ -868,14 +931,34 @@ public final class OverlayWindowController: NSWindowController {
             return
         }
 
-        guard let element = inspector.currentElement else { return }
-        showNewNote(for: element)
+        // Usually the highlighted element is the one clicked
+        if !isReadingElement {
+            guard let element = inspector.currentElement else { return }
+            showNewNote(for: element)
+            return
+        }
+        // The pointer only just got here and the highlight hasn't caught up, so read this spot
+        guard let point = updateHover(at: NSEvent.mouseLocation) else { return }
+        Task { [weak self, inspector] in
+            guard let element = await inspector.readElement(at: point).element else { return }
+            self?.showHighlight(for: element)
+            self?.showNewNote(for: element)
+        }
     }
 
     /// Open the window for writing a new note on an element
-    private func showNewNote(for element: AXElementInfo) {
-        guard !isPopoverActive, let elementScreenFrame = convertAXFrameToScreen(element.frame) else {
+    /// - Parameter context: What the note keeps about the element, if it has been read already.
+    ///   Otherwise it's read while the person writes.
+    private func showNewNote(for element: AXElementInfo, context: AccessibilityInspector.NoteContext? = nil) {
+        guard !isClosed, !isPopoverActive, let elementScreenFrame = convertAXFrameToScreen(element.frame) else {
             return
+        }
+        newNoteContext = context.map { (element.id, $0) }
+        if context == nil {
+            Task { [weak self, inspector] in
+                let context = await inspector.readNoteContext(for: element)
+                self?.newNoteContext = (element.id, context)
+            }
         }
 
         let preferredEdge = preferredPopoverEdge(for: elementScreenFrame)
@@ -889,10 +972,12 @@ public final class OverlayWindowController: NSWindowController {
             summary: NoteElementSummary(element: element, appName: targetApp.name),
             onAdd: { [weak self] text in
                 guard let self = self else { return }
+                let context = self.newNoteContext.flatMap { $0.elementID == element.id ? $0.context : nil }
                 _ = self.annotationStore.addAnnotation(
                     text: text,
                     for: element,
-                    windowTitle: self.inspector.getTargetWindowTitle(),
+                    windowTitle: context?.windowTitle ?? element.windowTitle,
+                    allAttributes: context?.allAttributes,
                     appName: self.targetApp.name,
                     bundleIdentifier: self.targetApp.bundleIdentifier
                 )
@@ -987,13 +1072,14 @@ public final class OverlayWindowController: NSWindowController {
             window?.orderFrontRegardless()
         }
         updateMenuBarBadges()
+        updateTrackingSpeed()
+        followTarget()
     }
 
     /// Move the overlay onto an open menu, or back to the app's window when it closes
     private func menuModeDidChange() {
-        overlayState.highlightFrame = nil
+        clearHighlight()
         overlayState.hoveredBadgeIndex = nil
-        elementLabelController.hide()
         lastPointerLocation = nil
         isPointerOverMenu = false
         applyMouseHandling()
@@ -1002,7 +1088,9 @@ public final class OverlayWindowController: NSWindowController {
         let level = menuSurface.map { NSWindow.Level(rawValue: max($0.layer, NSWindow.Level.floating.rawValue) + 1) } ?? .floating
         window?.level = level
         elementLabelController.level = NSWindow.Level(rawValue: level.rawValue + 1)
-        updateWindowFrame()
+        // Back over the window at once when a menu closes; the next read corrects it if it moved
+        if menuSurface == nil, !appIsMenuBarOnly, let appWindowFrame { place(over: appWindowFrame) }
+        followTarget()
         if menuSurface != nil {
             window?.orderFrontRegardless()
         }
@@ -1022,7 +1110,7 @@ public final class OverlayWindowController: NSWindowController {
         // Icons rarely move, so they're read again once a second at most
         guard !isReadingMenuBarIcons,
               Date().timeIntervalSince(lastMenuBarIconRead) >= 1,
-              let app = inspector.targetMenuBarElement else { return }
+              let app = inspector.quickTargetAppElement else { return }
         lastMenuBarIconRead = Date()
         isReadingMenuBarIcons = true
         let element = UncheckedElement(element: app)
@@ -1060,11 +1148,6 @@ public final class OverlayWindowController: NSWindowController {
     /// closed, else where its element was when the note was made. AX coordinates.
     private func frameForNoteWithoutBadge(_ note: Annotation) -> CGRect {
         guard menuSurface == nil, isInDropdown(note) else { return note.elementFrame }
-        // Opened from a notification as inspecting starts, before the icons were first read:
-        // read them now, once (the app element waits a quarter second at most)
-        if menuBarIcons.isEmpty, let app = inspector.targetMenuBarElement {
-            menuBarIcons = MenuBarNoteGrouping.icons(of: app)
-        }
         if let index = MenuBarNoteGrouping.iconIndex(for: note, icons: menuBarIcons, appIsMenuBarOnly: appIsMenuBarOnly) {
             return menuBarIcons[index].frame
         }
@@ -1079,48 +1162,73 @@ public final class OverlayWindowController: NSWindowController {
     /// Work out which notes belong to the menu that's open: their element has to be at their
     /// spot now. Runs when a menu or submenu opens and when notes change, not every frame.
     private func findNotesInOpenMenu() {
-        guard let surface = menuSurface, let app = inspector.targetMenuBarElement else {
+        menuNotesCheck += 1
+        guard let surface = menuSurface, let app = inspector.quickTargetAppElement.map(UncheckedElement.init) else {
             notesInOpenMenu = []
             return
         }
-        notesInOpenMenu = Set(annotationStore.annotations.filter { note in
-            guard isInDropdown(note) else { return false }
+        let candidates = annotationStore.annotations.filter(isInDropdown).compactMap { note in
             // Menu notes stay where they were made
             let frame = noteLocator?.frame(for: note, currentWindowFrame: nil) ?? note.elementFrame
-            return surface.frame.intersects(frame)
-                && ElementSearch.isShowing(ElementFingerprint(annotation: note), at: frame, in: app)
-        }.map(\.id))
+            return surface.frame.intersects(frame) ? (id: note.id, fingerprint: ElementFingerprint(annotation: note), frame: frame) : nil
+        }
+        guard !candidates.isEmpty else {
+            notesInOpenMenu = []
+            return
+        }
+        let check = menuNotesCheck
+        Task { [weak self] in
+            let showing = await AXWork.run {
+                Set(candidates.filter { ElementSearch.isShowing($0.fingerprint, at: $0.frame, in: app.element) }.map(\.id))
+            }
+            // Another menu may have opened in the meantime, with its own check
+            guard let self, !self.isClosed, self.menuNotesCheck == check else { return }
+            self.notesInOpenMenu = showing
+            self.updateAnnotationBadges()
+        }
     }
 
     /// Add a note to whatever is under the pointer, or open the note whose badge is there.
-    /// This is what Space does in a menu, where a click would choose the item.
-    /// - Returns: false when nothing of the inspected app is under the pointer
-    private func captureUnderPointer() -> Bool {
-        guard isInspectionActive, !isPopoverActive, window?.isVisible == true else { return false }
-        // Read what's under the pointer now, not at the last mouse move. This also clears the
-        // highlight and badge hover when the pointer isn't over the inspected app.
-        handleMouseMoved(NSEvent.mouseLocation)
-
-        // Keep what's under the pointer now: the menu closes as Loupe comes forward
-        let badge = overlayState.hoveredBadgeIndex.map { overlayState.annotationBadges[$0] }
-        let element = overlayState.highlightFrame != nil ? inspector.currentElement : nil
-        guard badge != nil || element != nil else { return false }
-
-        NSApp.activate()
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            if let badge {
-                self.openNote(id: badge.id, elementFrameAX: badge.elementFrameAX)
-            } else if let element {
-                self.showNewNote(for: element)
+    /// This is what Space does in a menu, where a click would choose the item. Beeps when
+    /// nothing of the inspected app is under the pointer.
+    private func captureUnderPointer() {
+        guard isInspectionActive, !isPopoverActive, window?.isVisible == true else {
+            NSSound.beep()
+            return
+        }
+        // Read what's under the pointer now, not at the last mouse move
+        guard let point = updateHover(at: NSEvent.mouseLocation) else {
+            clearHighlight()
+            guard let badge = overlayState.hoveredBadgeIndex.map({ overlayState.annotationBadges[$0] }) else {
+                NSSound.beep()
+                return
+            }
+            NSApp.activate()
+            DispatchQueue.main.async { [weak self] in
+                self?.openNote(id: badge.id, elementFrameAX: badge.elementFrameAX)
+            }
+            return
+        }
+        Task { [weak self, inspector] in
+            // Everything the note keeps is read before Loupe comes forward, since the menu closes then
+            guard let element = await inspector.readElement(at: point).element else {
+                NSSound.beep()
+                return
+            }
+            let context = await inspector.readNoteContext(for: element)
+            NSApp.activate()
+            DispatchQueue.main.async {
+                self?.showNewNote(for: element, context: context)
             }
         }
-        return true
     }
 
     // MARK: - Lifecycle
 
     public override func close() {
+        // Reads still waiting on the app are ignored from here on
+        isClosed = true
+
         // Remove click monitor before closing
         removeClickMonitor()
 
@@ -1491,7 +1599,7 @@ struct WindowOwner: Equatable {
 // MARK: - Annotation Badge
 
 /// Represents an annotation badge position in overlay-local coordinates for rendering
-struct AnnotationBadge {
+struct AnnotationBadge: Equatable {
     let id: UUID
     let number: Int
     let position: CGPoint

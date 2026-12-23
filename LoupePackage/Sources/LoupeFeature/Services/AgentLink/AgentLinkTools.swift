@@ -99,6 +99,7 @@ enum AgentLinkTools {
             // Ask macOS now. The stored answer is from launch, and setup keeps the app
             // open long after the person grants access, so it can be out of date.
             context.inspector.checkAccessibilityPermission()
+            let windowTitle = await context.inspector.readTargetWindowTitle()
             var status: [String: JSONValue] = [
                 "loupeVersion": .string(MCPHandler.appVersion),
                 "accessibilityPermission": .bool(context.inspector.isAccessibilityEnabled),
@@ -118,7 +119,7 @@ enum AgentLinkTools {
                 status["targetApp"] = [
                     "name": .string(app.name),
                     "app": .string(AnnotationStore.appKey(bundleIdentifier: app.bundleIdentifier, appName: app.name)),
-                    "screenText": ["windowTitle": optional(context.inspector.getTargetWindowTitle())],
+                    "screenText": ["windowTitle": optional(windowTitle)],
                 ]
                 status["notice"] = .string(screenTextNotice)
             } else {
@@ -292,9 +293,9 @@ enum AgentLinkTools {
                     return .failure("That note belongs to \(note.appName). Ask the user to select that app in Loupe first.")
                 }
                 // Where the element is now, which may differ from where it was when the note was made
-                let windowFrame = inspector.getTargetWindowFrame()
+                let windowFrame = await inspector.readTargetWindowFrame()
                 let frame: CGRect
-                if let app = context.selectedApp(), let location = context.locator?.locateNow(note, in: app) {
+                if let app = context.selectedApp(), let location = await context.locator?.locateNow(note, in: app) {
                     if location.isMissing {
                         return .failure("Loupe can't find this note's element in \(note.appName) right now. It may have been removed or renamed, or the app may be showing a different screen. It was last seen at x \(Int(location.frame.midX)), y \(Int(location.frame.midY)); pass x and y to look there.")
                     }
@@ -310,7 +311,9 @@ enum AgentLinkTools {
                 return .failure("Pass a note id or number, or x and y.")
             }
 
-            guard let element = inspector.elementAt(screenPosition: point) else {
+            let reading = await inspector.readElement(at: point)
+            guard reading.appIsResponding else { return .failure(notRespondingMessage) }
+            guard let element = reading.element else {
                 return .failure("Nothing from the selected app is at that spot. The app may be closed, minimized, or showing a different screen.")
             }
             return AgentLinkToolResult([
@@ -326,7 +329,7 @@ enum AgentLinkTools {
         AgentLinkTool(
             name: "find_elements",
             title: "Find elements",
-            description: "Search the app selected in Loupe for UI elements whose name, identifier, description, help or value contains some text, optionally of one role such as AXButton. Read-only.",
+            description: "Search the app selected in Loupe for UI elements whose name, identifier, description, help or value contains some text, optionally of one role such as AXButton. searchedWholeApp says whether Loupe got through the whole app; when it's false, an element that isn't in the results may still exist. Lists often leave out the text of rows that are scrolled out of view. Read-only.",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -345,12 +348,35 @@ enum AgentLinkTools {
             guard !query.isEmpty || role != nil else { return .failure("Pass a query, a role, or both.") }
             let limit = min(max(args["limit"]?.intValue ?? 10, 1), 50)
 
-            let elements = context.inspector.findElements(matching: query, role: role, limit: limit)
-            return AgentLinkToolResult([
-                "elements": .array(elements.map(elementJSON)),
-                "notice": .string(screenTextNotice),
-            ])
+            let result = await context.inspector.findElements(matching: query, role: role, limit: limit)
+            return findResult(result, limit: limit)
         }
+    }
+
+    static let notRespondingMessage = "The app isn't answering Loupe right now. It may be busy, hung, or paused at a breakpoint. Try again once it's running."
+
+    /// A search's results, saying plainly when Loupe didn't get through the whole app
+    static func findResult(_ result: ElementFindResult, limit: Int) -> AgentLinkToolResult {
+        if result.ending == .notResponding, result.matches.isEmpty { return .failure(notRespondingMessage) }
+        var json: [String: JSONValue] = [
+            "elements": .array(result.matches.map(elementJSON)),
+            "searchedWholeApp": .bool(result.ending == .finished),
+            "notice": .string(screenTextNotice),
+        ]
+        let partial = "so an element that isn't listed may still exist"
+        switch result.ending {
+        case .finished:
+            break
+        case .limitReached:
+            json["searchNote"] = .string("Stopped at \(limit) results, so there may be more. Raise limit, or search for more specific text.")
+        case .outOfTime:
+            json["searchNote"] = .string("This app is slow to search. Loupe stopped after checking \(result.examined) elements, \(partial). To check one spot, use inspect_element with a note's number or with x and y.")
+        case .tooManyElements:
+            json["searchNote"] = .string("This app is very large. Loupe stopped after checking \(result.examined) elements, \(partial). To check one spot, use inspect_element with a note's number or with x and y.")
+        case .notResponding:
+            json["searchNote"] = .string("The app stopped answering partway through, \(partial). Try again once it's running normally.")
+        }
+        return AgentLinkToolResult(.object(json))
     }
 
     // MARK: - JSON Shapes
