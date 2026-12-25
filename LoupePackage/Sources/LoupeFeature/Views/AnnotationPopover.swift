@@ -4,69 +4,63 @@ extension Notification.Name {
     static let loupePopoverReadyForFocus = Notification.Name("loupePopoverReadyForFocus")
 }
 
-/// What the note window shows about the element a note is attached to.
-/// Built from a live element (new note) or from a saved note (existing note).
+/// What the note window shows about the elements a note is attached to.
+/// Built from live elements (new note) or from a saved note (existing note).
 struct NoteElementSummary {
+    /// One of several elements, by the words on it
+    struct Element: Identifiable, Equatable {
+        let id: UUID
+        let name: String
+    }
+
     /// Plain-language kind and app, e.g. "Menu in TextEdit"
     let kindLine: String
-    /// The words on the element, e.g. "\"Regular\"", or the kind when it has none
+    /// The words on the element, e.g. "\"Regular\"", or the kind when it has none. For several
+    /// elements, how many there are, e.g. "3 buttons".
     let nameLine: String
     /// Technical details for the Details section (raw accessibility names, for developers)
     let details: [(label: String, value: String)]
+    /// Every element, when the note is about several
+    let elements: [Element]
+
+    var isGroup: Bool { !elements.isEmpty }
 
     init(element: AXElementInfo, appName: String?) {
-        self.init(
-            role: element.role,
-            identifier: element.identifier,
-            title: element.title,
-            description: element.axDescription,
-            value: element.value,
-            path: element.hierarchyPath,
-            appName: appName
-        )
+        self.init(elements: [NoteElement(element)], appName: appName)
     }
 
     init(annotation: Annotation) {
-        self.init(
-            role: annotation.elementRole,
-            identifier: annotation.elementIdentifier,
-            title: annotation.elementTitle,
-            description: annotation.elementDescription,
-            value: annotation.elementValue,
-            path: annotation.hierarchyPath,
-            appName: annotation.appName
-        )
+        self.init(elements: annotation.elements, appName: annotation.appName)
     }
 
-    private init(
-        role: String,
-        identifier: String?,
-        title: String?,
-        description: String?,
-        value: String?,
-        path: [HierarchyNode],
-        appName: String?
-    ) {
-        let kind = ElementKind.name(forRole: role)
-        if let appName, !appName.isEmpty {
-            kindLine = "\(kind) in \(appName)"
-        } else {
-            kindLine = kind
-        }
-        if let visible = ElementKind.visibleText(title: title, description: description, value: value, identifier: identifier) {
-            nameLine = "\u{201C}\(visible)\u{201D}"
-        } else {
-            nameLine = kind
+    init(elements: [NoteElement], appName: String?) {
+        let place = appName.flatMap { $0.isEmpty ? nil : " in \($0)" } ?? ""
+        if elements.count > 1 {
+            kindLine = "Selected\(place)"
+            nameLine = elements.displayLabel(style: .humanized)
+            details = elements.map { (ElementKind.name(forRole: $0.role), $0.displayLabel(style: .technical)) }
+            self.elements = elements.map { element in
+                Element(id: element.id, name: element.visibleText ?? ElementKind.name(forRole: element.role))
+            }
+            return
         }
 
+        self.elements = []
+        let role = elements.first?.role ?? ""
+        let kind = ElementKind.name(forRole: role)
+        kindLine = "\(kind)\(place)"
+        nameLine = elements.first?.visibleText.map { "\u{201C}\($0)\u{201D}" } ?? kind
+
         var rows: [(label: String, value: String)] = [("Role", role)]
-        if let identifier, !identifier.isEmpty { rows.append(("Identifier", identifier)) }
-        if let title, !title.isEmpty { rows.append(("Title", title)) }
-        if let description, !description.isEmpty { rows.append(("Description", description)) }
-        if let value, !value.isEmpty { rows.append(("Value", value)) }
-        if !path.isEmpty {
-            rows.append(("Path", path.map { $0.annotatedString }.joined(separator: " > ")))
+        func add(_ label: String, _ value: String?) {
+            if let value, !value.isEmpty { rows.append((label, value)) }
         }
+        add("Identifier", elements.first?.identifier)
+        add("Title", elements.first?.title)
+        add("Description", elements.first?.description)
+        add("Value", elements.first?.value)
+        add("Text", elements.first?.textInside?.joined(separator: ", "))
+        add("Path", elements.first?.hierarchyPath.map(\.annotatedString).joined(separator: " > "))
         details = rows
     }
 }
@@ -75,19 +69,26 @@ struct NoteElementSummary {
 /// something unsaved (which makes the window hold on to clicks elsewhere), and the window's size.
 @MainActor
 final class NoteWindowState: ObservableObject {
+    /// What the note is about, which changes as elements are added and removed
+    @Published var summary: NoteElementSummary
     @Published var hasUnsavedInput = false
     /// The newest copy of the note on show, sent when it changes outside the window
     /// (an agent replied or marked it done), so the open window keeps up
     @Published var latestNote: Annotation?
-    /// Loupe can't find the note's element on screen right now
-    @Published var isElementMissing = false
+    /// The note's elements that Loupe can't find on screen right now
+    @Published var missingElementIDs: Set<UUID> = []
     var onSizeChange: ((CGSize) -> Void)?
+
+    init(summary: NoteElementSummary) {
+        self.summary = summary
+    }
 }
 
 /// The note window: write a new note, or follow the conversation on an existing one
 struct AnnotationPopover: View {
     enum Mode {
-        case new(onAdd: (String) -> Void)
+        /// `canPickMore` when elements can be added by ⌘-clicking them in the app
+        case new(canPickMore: Bool, onRemoveElement: (UUID) -> Void, onAdd: (String) -> Void)
         case existing(
             note: Annotation,
             onEdit: (String) -> Annotation?,
@@ -100,8 +101,9 @@ struct AnnotationPopover: View {
         case newNote, reply, edit
     }
 
-    let summary: NoteElementSummary
     let mode: Mode
+    /// Called with the element whose name the pointer is over, or nil when it leaves
+    let onPointAtElement: (UUID?) -> Void
     let onClose: () -> Void
     @ObservedObject var windowState: NoteWindowState
 
@@ -123,9 +125,16 @@ struct AnnotationPopover: View {
     /// How long the window takes to open or close a section, like the details
     static let resizeAnimationDuration: Double = 0.22
 
-    init(summary: NoteElementSummary, mode: Mode, windowState: NoteWindowState, onClose: @escaping () -> Void) {
-        self.summary = summary
+    private var summary: NoteElementSummary { windowState.summary }
+
+    init(
+        mode: Mode,
+        windowState: NoteWindowState,
+        onPointAtElement: @escaping (UUID?) -> Void = { _ in },
+        onClose: @escaping () -> Void
+    ) {
         self.mode = mode
+        self.onPointAtElement = onPointAtElement
         self.windowState = windowState
         self.onClose = onClose
         if case .existing(let note, _, _, _) = mode {
@@ -136,12 +145,23 @@ struct AnnotationPopover: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             header
+            if summary.isGroup {
+                ElementChips(
+                    elements: summary.elements,
+                    missingIDs: windowState.missingElementIDs,
+                    onRemove: onRemoveElement,
+                    onPointAt: onPointAtElement
+                )
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
+                .transition(.opacity)
+            }
             if showDetails {
                 detailsView
                     .transition(.opacity)
             }
-            if note != nil, windowState.isElementMissing {
-                missingElementNotice
+            if note != nil, let missingText {
+                missingElementNotice(missingText)
                     .transition(.opacity)
             }
             Divider().opacity(0.6)
@@ -198,6 +218,7 @@ struct AnnotationPopover: View {
                     .font(.headline)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .contentTransition(.numericText())
             }
             Spacer(minLength: 4)
             if let attention {
@@ -236,13 +257,25 @@ struct AnnotationPopover: View {
         .padding(.bottom, 10)
     }
 
-    /// Shown while Loupe can't find the note's element, for example after an agent removed or
-    /// renamed it, or while the app shows a different screen. Goes away when it turns up again.
-    private var missingElementNotice: some View {
+    private var missingText: String? {
+        let missing = windowState.missingElementIDs.count
+        guard missing > 0 else { return nil }
+        if !summary.isGroup {
+            return "Loupe can't find this element on screen right now. Its badge shows where it was last seen."
+        }
+        return missing == summary.elements.count
+            ? "Loupe can't find these elements on screen right now. The note's badge shows where they were last seen."
+            : "Loupe can't find \(missing) of these elements on screen right now."
+    }
+
+    /// Shown while Loupe can't find some of what the note is about, for example after an agent
+    /// removed or renamed it, or while the app shows a different screen. Goes away when it turns
+    /// up again.
+    private func missingElementNotice(_ text: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Image(systemName: "eye.slash")
                 .accessibilityHidden(true)
-            Text("Loupe can't find this element on screen right now. Its badge shows where it was last seen.")
+            Text(text)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .font(.caption)
@@ -254,16 +287,33 @@ struct AnnotationPopover: View {
 
     // MARK: New note
 
+    private var canPickMore: Bool {
+        if case .new(let canPickMore, _, _) = mode { return canPickMore }
+        return false
+    }
+
+    /// nil for a saved note, whose elements stay as they are
+    private var onRemoveElement: ((UUID) -> Void)? {
+        if case .new(_, let onRemoveElement, _) = mode { return onRemoveElement }
+        return nil
+    }
+
     private var newNoteBody: some View {
         VStack(alignment: .leading, spacing: 12) {
             inputField("What should change?", text: $newText, lines: 3...6)
                 .focused($focus, equals: .newNote)
             HStack {
+                if canPickMore {
+                    Text(summary.isGroup ? "⌘-click to add or remove" : "⌘-click to add more")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityLabel("Command-click elements in the app to add or remove them")
+                }
                 Spacer()
                 Button("Cancel") { onClose() }
                     .keyboardShortcut(.cancelAction)
                 Button("Add") {
-                    if case .new(let onAdd) = mode { onAdd(newText) }
+                    if case .new(_, _, let onAdd) = mode { onAdd(newText) }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(isBlank(newText))
@@ -577,6 +627,11 @@ final class AnnotationPopoverController {
     private let inspectedApp: pid_t
     /// The saved note the open window is showing; nil for a new note or when nothing is open
     private var shownNoteID: UUID?
+    /// The open window is for a new note that can still take more elements
+    private(set) var canPickMore = false
+    /// Asked about a ⌘-click or ⇧-click that went to another app: whether it was meant for the
+    /// note, given where it was on screen
+    var takesMissedPick: ((NSPoint) -> Bool)?
 
     /// - Parameter inspectedApp: The process ID of the app the notes are about
     init(inspectedApp: pid_t) {
@@ -590,17 +645,24 @@ final class AnnotationPopoverController {
     /// Spacing between element and panel edge
     private let panelOffset: CGFloat = 8
 
-    /// Show the window for writing a new note on an element
+    /// Show the window for writing a new note on an element, or on several
     /// - Parameters:
-    ///   - elementFrame: The element's frame in screen coordinates (AppKit: origin at bottom-left)
+    ///   - elementFrame: The frame of the element, or around all of them, in screen coordinates
+    ///     (AppKit: origin at bottom-left)
     ///   - preferredEdge: Which edge of the element to attach the window to
-    ///   - summary: What to show about the element
+    ///   - summary: What to show about the elements
+    ///   - canPickMore: Whether more elements can be added while the note is written
+    ///   - onRemoveElement: Called when the user takes one of several elements off the note
+    ///   - onPointAtElement: Called when the pointer is over an element's name, or leaves it (nil)
     ///   - onAdd: Called with the note's text when the user adds it
     ///   - onDismiss: Called when the window closes
     func showNewNote(
         forElementFrame elementFrame: NSRect,
         preferredEdge: NSRectEdge,
         summary: NoteElementSummary,
+        canPickMore: Bool = false,
+        onRemoveElement: @escaping (UUID) -> Void = { _ in },
+        onPointAtElement: @escaping (UUID?) -> Void = { _ in },
         onAdd: @escaping (String) -> Void,
         onDismiss: (() -> Void)? = nil
     ) {
@@ -609,17 +671,27 @@ final class AnnotationPopoverController {
             preferredEdge: preferredEdge,
             summary: summary,
             focusesOnOpen: true,
+            onPointAtElement: onPointAtElement,
             onDismiss: onDismiss
         ) { [weak self] in
-            .new(onAdd: { text in
+            .new(canPickMore: canPickMore, onRemoveElement: onRemoveElement, onAdd: { text in
                 onAdd(text)
                 self?.dismiss()
             })
+        }
+        self.canPickMore = canPickMore
+    }
+
+    /// Show what the new note is about after elements were added or removed
+    func elementsDidChange(_ summary: NoteElementSummary) {
+        withAnimation(.smooth(duration: AnnotationPopover.resizeAnimationDuration)) {
+            windowState?.summary = summary
         }
     }
 
     /// Show a saved note as a conversation the user can reply to, edit, or delete
     /// - Parameters:
+    ///   - onPointAtElement: Called when the pointer is over an element's name, or leaves it (nil)
     ///   - onEdit: Saves new text for the user's note and returns the updated note
     ///   - onReply: Adds the user's reply and returns the updated note
     ///   - onDelete: Deletes the note (the window then closes)
@@ -628,6 +700,7 @@ final class AnnotationPopoverController {
         forElementFrame elementFrame: NSRect,
         preferredEdge: NSRectEdge,
         summary: NoteElementSummary,
+        onPointAtElement: @escaping (UUID?) -> Void = { _ in },
         onEdit: @escaping (String) -> Annotation?,
         onReply: @escaping (String) -> Annotation?,
         onDelete: @escaping () -> Void,
@@ -638,6 +711,7 @@ final class AnnotationPopoverController {
             preferredEdge: preferredEdge,
             summary: summary,
             focusesOnOpen: NoteAttention(note: note).focusesReply,
+            onPointAtElement: onPointAtElement,
             onDismiss: onDismiss
         ) { [weak self] in
             .existing(
@@ -656,14 +730,18 @@ final class AnnotationPopoverController {
     /// The saved note whose window is open, if any
     var openNoteID: UUID? { shownNoteID }
 
-    /// Tell the open note window whether Loupe can find its element
-    /// - Parameter missingIDs: Notes whose element can't be found right now
+    /// Whether a note window is open, and not on its way out
+    var isOpen: Bool { panel != nil }
+
+    /// Tell the open note window which of its elements Loupe can't find
+    /// - Parameter missingIDs: Every element with a note that can't be found right now. A note's
+    ///   first element goes by the note's id.
     func elementsMissingDidChange(_ missingIDs: Set<UUID>) {
         guard let id = shownNoteID, let windowState else { return }
-        let isMissing = missingIDs.contains(id)
-        guard windowState.isElementMissing != isMissing else { return }
+        let missing = missingIDs.intersection([id] + windowState.summary.elements.map(\.id))
+        guard windowState.missingElementIDs != missing else { return }
         withAnimation(.smooth(duration: AnnotationPopover.resizeAnimationDuration)) {
-            windowState.isElementMissing = isMissing
+            windowState.missingElementIDs = missing
         }
     }
 
@@ -708,6 +786,7 @@ final class AnnotationPopoverController {
         preferredEdge: NSRectEdge,
         summary: NoteElementSummary,
         focusesOnOpen: Bool,
+        onPointAtElement: @escaping (UUID?) -> Void,
         onDismiss: (() -> Void)?,
         mode makeMode: () -> AnnotationPopover.Mode
     ) {
@@ -721,7 +800,7 @@ final class AnnotationPopoverController {
         // covering all screens causes WindowServer hangs. The modal behavior (wiggle on
         // click-outside, Escape to dismiss) works without the visual dim effect.
 
-        let state = NoteWindowState()
+        let state = NoteWindowState(summary: summary)
         lastContentSize = nil
         state.onSizeChange = { [weak self] size in
             self?.lastContentSize = size
@@ -737,9 +816,9 @@ final class AnnotationPopoverController {
 
         // Create the SwiftUI content
         let content = AnnotationPopover(
-            summary: summary,
             mode: makeMode(),
             windowState: state,
+            onPointAtElement: onPointAtElement,
             onClose: { [weak self] in
                 self?.dismiss()
             }
@@ -1050,16 +1129,41 @@ final class AnnotationPopoverController {
 
             // print("[Loupe] CLICK (global): location=\(clickLocation), panelFrame=\(panel.frame), isInsidePanel=\(isInsidePanel)")
 
-            if !isInsidePanel {
-                // Reading a note (nothing typed yet): a click elsewhere just closes it,
-                // like a standard macOS popover.
-                guard self.windowState?.hasUnsavedInput == true else {
-                    self.dismiss()
-                    return
-                }
-                // Unsaved typing: wiggle instead of closing so nothing is lost, and keep typing here
-                self.wiggle()
-                keyboard.mouseWentDown(event)
+            guard !isInsidePanel else { return }
+            // Clicks that add to the note are the overlay's. One that came so soon after ⌘ that
+            // the overlay couldn't take it still counts, rather than closing the note.
+            if self.canPickMore, event.type == .leftMouseDown, OverlayWindowController.isAddKey(event.modifierFlags),
+               self.takesMissedPick?(clickLocation) == true {
+                self.keepKeyboard()
+            } else {
+                self.dismissUnlessTyping()
+                // Still open, so keep typing in it
+                if self.panel != nil { keyboard.mouseWentDown(event) }
+            }
+        }
+    }
+
+    /// Close the note window, unless that would lose something the user typed
+    func dismissUnlessTyping() {
+        // Reading a note (nothing typed yet): a click elsewhere just closes it,
+        // like a standard macOS popover.
+        guard windowState?.hasUnsavedInput == true else {
+            dismiss()
+            return
+        }
+        // Unsaved typing: wiggle instead of closing so nothing is lost
+        wiggle()
+    }
+
+    /// Keep the keyboard in the note after a click that added to it but went to the app. The app
+    /// only takes the keyboard once it has handled the click, so watch for that a moment.
+    private func keepKeyboard() {
+        guard let panel else { return }
+        Task { [weak self, weak panel] in
+            for _ in 0..<10 {
+                guard let panel, self?.panel === panel else { return }
+                if !panel.isKeyWindow { panel.makeKeyAndOrderFront(nil) }
+                try? await Task.sleep(for: .milliseconds(50))
             }
         }
     }
@@ -1131,6 +1235,7 @@ final class AnnotationPopoverController {
         windowState?.onSizeChange = nil
         windowState = nil
         shownNoteID = nil
+        canPickMore = false
 
         guard let panel = panel else {
             onDismissCallback?()

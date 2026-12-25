@@ -105,6 +105,16 @@ final class AXReader {
         value(element, kAXChildrenAttribute) as? [AXUIElement] ?? []
     }
 
+    /// What's inside an element, leaving out what a long list has scrolled away when the list
+    /// says which rows are showing. Saves asking about thousands of rows nobody can see.
+    func shownChildren(of element: AXUIElement, role: String) -> [AXUIElement] {
+        guard role == kAXTableRole || role == kAXOutlineRole,
+              let rows = value(element, kAXVisibleRowsAttribute) as? [AXUIElement], !rows.isEmpty else {
+            return children(of: element)
+        }
+        return [self.element(element, kAXHeaderAttribute)].compactMap { $0 } + rows
+    }
+
     func windows(of app: AXUIElement) -> [AXUIElement] {
         value(app, kAXWindowsAttribute) as? [AXUIElement] ?? []
     }
@@ -125,16 +135,48 @@ final class AXReader {
         return element
     }
 
+    /// The element itself or the nearest one around it of a kind, a few steps up at most
+    func ancestor(of element: AXUIElement, role: String) -> AXUIElement? {
+        var current: AXUIElement? = element
+        for _ in 0...ElementSearch.ancestorsToCheck {
+            guard let node = current else { return nil }
+            if string(node, kAXRoleAttribute) == role { return node }
+            current = self.element(node, kAXParentAttribute)
+        }
+        return nil
+    }
+
     func frame(_ element: AXUIElement) -> CGRect? {
         guard let position = value(element, kAXPositionAttribute),
-              let dimensions = value(element, kAXSizeAttribute),
-              CFGetTypeID(position) == AXValueGetTypeID(),
+              let dimensions = value(element, kAXSizeAttribute) else { return nil }
+        return Self.frame(position: position, size: dimensions)
+    }
+
+    /// A frame from an element's position and size, when they were read along with other attributes
+    static func frame(position: CFTypeRef, size dimensions: CFTypeRef) -> CGRect? {
+        guard CFGetTypeID(position) == AXValueGetTypeID(),
               CFGetTypeID(dimensions) == AXValueGetTypeID() else { return nil }
         var point = CGPoint.zero
         var size = CGSize.zero
         guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
               AXValueGetValue(dimensions as! AXValue, .cgSize, &size) else { return nil }
         return CGRect(origin: point, size: size)
+    }
+
+    /// The part of some text's frame that its words take up, from side to side
+    /// - Returns: nil when the app doesn't say. How far down the words start isn't reliable (a
+    ///   title drawn in the middle of its frame is reported at the top), so that's left as it is.
+    func frameOfWords(_ text: String, in element: AXUIElement, frame: CGRect) -> CGRect? {
+        var range = CFRange(location: 0, length: text.utf16.count)
+        guard let parameter = AXValueCreate(.cfRange, &range) else { return nil }
+        var value: CFTypeRef?
+        guard ask({
+            AXUIElementCopyParameterizedAttributeValue(element, kAXBoundsForRangeParameterizedAttribute as CFString, parameter, &value)
+        }), let value, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+        var words = CGRect.zero
+        guard AXValueGetValue(value as! AXValue, .cgRect, &words), words.width > 0 else { return nil }
+        let part = frame.intersection(CGRect(x: words.minX, y: frame.minY, width: words.width, height: frame.height))
+        return part.isNull ? nil : part
     }
 
     /// The element's accessibility identifier, leaving out action names such as `menuAction:`
@@ -162,17 +204,21 @@ final class AXReader {
         guard let role = string(element, kAXRoleAttribute) else { return nil }
         let frame = frame(element) ?? .zero
         let window = enclosingWindow(of: element)
+        let title = string(element, kAXTitleAttribute)
+        let description = string(element, kAXDescriptionAttribute)
         let info = AXElementInfo(
             role: role,
             subrole: string(element, kAXSubroleAttribute),
             identifier: developerIdentifier(of: element),
-            title: string(element, kAXTitleAttribute),
+            title: title,
             value: string(element, kAXValueAttribute),
             frame: frame,
             hierarchyPath: hierarchyPath(from: element),
             element: element,
             siblings: siblings(of: element, elementFrame: frame, maxCount: 4),
-            axDescription: string(element, kAXDescriptionAttribute),
+            axDescription: description,
+            textInside: ElementKind.accessibleName(title: title, description: description) == nil
+                ? textInside(element, role: role) : [],
             help: string(element, kAXHelpAttribute),
             roleDescription: string(element, kAXRoleDescriptionAttribute),
             enabled: bool(element, kAXEnabledAttribute),
@@ -182,6 +228,35 @@ final class AXReader {
         )
         // Half an answer would put the highlight, or a note, in the wrong place
         return stop == nil ? info : nil
+    }
+
+    /// The words inside a list row or cell, which is what a person knows it by
+    private func textInside(_ element: AXUIElement, role: String) -> [String] {
+        guard role == kAXRowRole || role == kAXCellRole else { return [] }
+        let attributes = [
+            kAXRoleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute, kAXPositionAttribute, kAXSizeAttribute,
+        ]
+        var pieces: [RowText.Piece] = []
+        var queue = children(of: element)
+        var index = 0
+        while index < queue.count, index < 40, stop == nil {
+            let child = queue[index]
+            index += 1
+            let values = values(child, attributes)
+            guard values.count == attributes.count, let role = values[0] as? String else { continue }
+            guard BoxRules.onePiece.contains(role) else {
+                queue += children(of: child)
+                continue
+            }
+            pieces.append(RowText.Piece(
+                role: role,
+                title: values[1] as? String,
+                description: values[2] as? String,
+                value: values[3] as? String,
+                frame: Self.frame(position: values[4], size: values[5]) ?? .zero
+            ))
+        }
+        return RowText.words(in: pieces)
     }
 
     private func hierarchyPath(from element: AXUIElement) -> [HierarchyNode] {

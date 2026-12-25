@@ -91,21 +91,31 @@ public final class AccessibilityInspector {
         var appIsResponding = true
     }
 
-    /// What a new note keeps about its element beyond what the hover shows
-    struct NoteContext: Sendable {
-        /// Every accessibility attribute, for Forensic output and agents
-        var allAttributes: [String: String]
+    /// What a new note keeps about its elements beyond what the hover or the box showed
+    struct NoteDetails: Sendable {
+        /// Everything about each element, by its id. Leaves out any that are gone, or that the
+        /// app was too slow to answer for.
+        var elements: [UUID: NoteElement] = [:]
         /// The title of the window the app was working in
         var windowTitle: String?
+        /// The app stopped answering partway, so what's left out may still be there
+        var isCutShort = false
     }
 
+    /// How long reading a new note's elements may take. An app this slow leaves the rest of them
+    /// with what was known when they were picked.
+    nonisolated static let noteDetailsTimeLimit: Duration = .seconds(5)
+
     /// Read the app's element at a screen position (AX coordinates, top-left origin)
-    func readElement(at screenPosition: CGPoint) async -> ElementReading {
+    /// - Parameter role: The kind of element to look for, when it's known. Text in the middle of
+    ///   a list row then gives the row.
+    func readElement(at screenPosition: CGPoint, role: String? = nil) async -> ElementReading {
         guard let app = targetAppElement.map(UncheckedElement.init) else { return ElementReading() }
         return await AXWork.run {
             let reader = AXReader()
-            let element = reader.element(at: screenPosition, in: app.element).flatMap(reader.info)
-            return ElementReading(element: element, appIsResponding: reader.stop == nil)
+            let hit = reader.element(at: screenPosition, in: app.element)
+            let element = hit.map { hit in role.flatMap { reader.ancestor(of: hit, role: $0) } ?? hit }
+            return ElementReading(element: element.flatMap(reader.info), appIsResponding: reader.stop == nil)
         }
     }
 
@@ -114,54 +124,33 @@ public final class AccessibilityInspector {
         currentElement = element
     }
 
-    /// Read what a new note keeps about its element
-    func readNoteContext(for element: AXElementInfo) async -> NoteContext {
-        let target = UncheckedElement(element: element.element)
+    /// Read what a new note keeps about its elements
+    func readDetails(of picked: [PickedElement]) async -> NoteDetails {
         let app = quickTargetAppElement.map(UncheckedElement.init)
         return await AXWork.run {
-            let reader = AXReader()
-            let attributes = reader.allAttributes(of: target.element)
-            let window = app.flatMap { reader.mainWindow(of: $0.element) }
-            return NoteContext(
-                allAttributes: attributes,
-                windowTitle: window.flatMap { reader.string($0, kAXTitleAttribute) }
-            )
+            let reader = AXReader(timeLimit: Self.noteDetailsTimeLimit)
+            var details = NoteDetails()
+            details.windowTitle = app
+                .flatMap { reader.mainWindow(of: $0.element) }
+                .flatMap { reader.string($0, kAXTitleAttribute) }
+            for item in picked {
+                // The hover already read everything else about an element that was clicked
+                let info = item.info ?? reader.info(for: item.element.element)
+                let attributes = reader.allAttributes(of: item.element.element)
+                guard reader.stop == nil else { break }
+                if let info { details.elements[item.id] = NoteElement(info, id: item.id, allAttributes: attributes) }
+            }
+            details.isCutShort = reader.stop != nil
+            return details
         }
     }
 
-    // MARK: - Region Selection
+    // MARK: - Several Elements at Once
 
-    /// Find all elements within a screen region
-    /// - Parameter region: The region in AX coordinates (top-left origin)
-    /// - Returns: Array of elements found within the region
-    public func elementsInRegion(_ region: CGRect) -> [AXElementInfo] {
-        guard let app = targetAppElement else { return [] }
-        let reader = AXReader()
-
-        var elements: [AXElementInfo] = []
-        var seenFrames = Set<String>()
-
-        // Sample points in a grid pattern within the region
-        let stepSize: CGFloat = 20  // Sample every 20 points
-        var y = region.minY + stepSize / 2
-
-        while y < region.maxY {
-            var x = region.minX + stepSize / 2
-            while x < region.maxX {
-                if let element = reader.element(at: CGPoint(x: x, y: y), in: app).flatMap(reader.info) {
-                    // Use frame as a unique identifier to deduplicate
-                    let frameKey = "\(element.frame.origin.x),\(element.frame.origin.y),\(element.frame.width),\(element.frame.height)"
-                    if !seenFrames.contains(frameKey) {
-                        seenFrames.insert(frameKey)
-                        elements.append(element)
-                    }
-                }
-                x += stepSize
-            }
-            y += stepSize
-        }
-
-        return elements
+    /// Start reading the window under a point, for a box being dragged from there
+    /// - Parameter onUpdate: Called on the main thread as more is read
+    func scanWindow(at start: CGPoint, onUpdate: @escaping @MainActor @Sendable () -> Void) -> WindowScan? {
+        quickTargetAppElement.map { WindowScan(app: $0, start: start, onUpdate: onUpdate) }
     }
 
     // MARK: - Search (read-only, used by Agent Link)

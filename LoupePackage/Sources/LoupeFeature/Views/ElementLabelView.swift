@@ -21,16 +21,19 @@ public struct ElementLabelView: View {
     let description: String?
     let identifier: String?
     let value: String?
+    /// The words inside a list row
+    let textInside: [String]
     let namingStyle: NamingStyle
-    /// A second line saying how to add a note, where clicking won't (inside menus)
+    /// A second line saying how to make a note here, when a plain click isn't all there is
     let hint: String?
 
-    public init(role: String, title: String?, description: String? = nil, identifier: String?, value: String? = nil, namingStyle: NamingStyle = .humanized, hint: String? = nil) {
+    public init(role: String, title: String?, description: String? = nil, identifier: String?, value: String? = nil, textInside: [String] = [], namingStyle: NamingStyle = .humanized, hint: String? = nil) {
         self.role = role
         self.title = title
         self.description = description
         self.identifier = identifier
         self.value = value
+        self.textInside = textInside
         self.namingStyle = namingStyle
         self.hint = hint
     }
@@ -46,10 +49,7 @@ public struct ElementLabelView: View {
                 }
             }
             if let hint {
-                Text(hint)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
+                LabelHint(text: hint)
             }
         }
         .padding(.horizontal, 8)
@@ -64,7 +64,9 @@ public struct ElementLabelView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundColor(.secondary)
 
-            if let displayText = ElementKind.visibleText(title: title, description: description, value: value, identifier: identifier) {
+            if let displayText = ElementKind.visibleText(
+                title: title, description: description, value: value, textInside: textInside, identifier: identifier
+            ) {
                 Text("\u{201C}\(displayText)\u{201D}")
                     .font(.system(size: 11, weight: .regular))
                     .foregroundColor(.primary)
@@ -84,6 +86,39 @@ public struct ElementLabelView: View {
     /// Build technical string like `AXButton[title="Save"]`
     private var technicalString: String {
         ElementKind.technicalLabel(role: role, identifier: identifier, title: title, description: description)
+    }
+}
+
+/// The label's smaller second line
+private struct LabelHint: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .medium))
+            .foregroundColor(.secondary)
+            .lineLimit(1)
+    }
+}
+
+/// The label while several elements are being picked: "3 buttons"
+private struct PickLabelView: View {
+    let text: String
+    let hint: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(text)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(.primary)
+                .lineLimit(1)
+            if let hint {
+                LabelHint(text: hint)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .loupeLabelGlassBackground(cornerRadius: 6)
     }
 }
 
@@ -144,16 +179,39 @@ public final class ElementLabelWindowController {
     ///   - namingStyle: The naming style to use for display
     ///   - hint: A second line saying how to add a note, where clicking won't
     public func show(for element: AXElementInfo, highlightFrame: CGRect, namingStyle: NamingStyle = .humanized, hint: String? = nil) {
-        let labelView = ElementLabelView(
+        let label = ElementLabelView(
             role: element.role,
             title: element.title,
             description: element.axDescription,
             identifier: element.identifier,
             value: element.value,
+            textInside: element.textInside,
             namingStyle: namingStyle,
             hint: hint
         )
+        present(label) { size in
+            // A label above or below a menu item would cover the items next to it
+            element.role == "AXMenuItem"
+                ? Self.originBeside(highlightFrame, size: size)
+                : self.origin(above: highlightFrame, size: size)
+        }
+    }
 
+    /// Say what's picked, above an element
+    /// - Parameter frame: The element's frame in screen coordinates (AppKit coordinate system)
+    func show(_ text: String, hint: String?, above frame: CGRect) {
+        present(PickLabelView(text: text, hint: hint)) { self.origin(above: frame, size: $0) }
+    }
+
+    /// Say what's picked, below and to the right of the pointer
+    /// - Parameter pointer: In screen coordinates (AppKit coordinate system)
+    func show(_ text: String, hint: String?, beside pointer: NSPoint) {
+        present(PickLabelView(text: text, hint: hint)) { size in
+            Self.origin(beside: pointer, size: size, visibleFrame: (NSScreen.screen(containing: pointer) ?? NSScreen.primaryScreen)?.visibleFrame)
+        }
+    }
+
+    private func present(_ label: some View, at origin: (NSSize) -> NSPoint) {
         if window == nil {
             createWindow()
         }
@@ -161,7 +219,7 @@ public final class ElementLabelWindowController {
         guard let window = window else { return }
 
         // Update content
-        let hosting = NSHostingView(rootView: labelView)
+        let hosting = NSHostingView(rootView: label)
         hosting.frame = NSRect(x: 0, y: 0, width: 200, height: 24)
         window.contentView = hosting
 
@@ -172,23 +230,22 @@ public final class ElementLabelWindowController {
             height: fittingSize.height + 4
         )
 
-        let adjustedOrigin: NSPoint
-        // A label above or below a menu item would cover the items next to it
-        if element.role == "AXMenuItem" {
-            adjustedOrigin = Self.originBeside(highlightFrame, size: labelSize)
-        } else {
-            // Position above the highlight, centered horizontally
-            let labelOrigin = NSPoint(
-                x: highlightFrame.midX - labelSize.width / 2,
-                y: highlightFrame.maxY + 8  // 8px above the element
-            )
-
-            // Ensure label stays on screen
-            adjustedOrigin = adjustOriginToScreen(labelOrigin, size: labelSize)
-        }
-
-        window.setFrame(NSRect(origin: adjustedOrigin, size: labelSize), display: true)
+        window.setFrame(NSRect(origin: origin(labelSize), size: labelSize), display: true)
         window.orderFront(nil)
+    }
+
+    /// Above the highlight, centered horizontally, and on screen
+    private func origin(above frame: CGRect, size: NSSize) -> NSPoint {
+        adjustOriginToScreen(NSPoint(x: frame.midX - size.width / 2, y: frame.maxY + 8), size: size)
+    }
+
+    /// Below and to the right of the pointer, or on its other side where the screen ends
+    nonisolated static func origin(beside pointer: NSPoint, size: NSSize, visibleFrame visible: CGRect?) -> NSPoint {
+        var origin = NSPoint(x: pointer.x + 18, y: pointer.y - 20 - size.height)
+        guard let visible else { return origin }
+        if origin.x + size.width > visible.maxX - 4 { origin.x = pointer.x - 12 - size.width }
+        if origin.y < visible.minY + 4 { origin.y = pointer.y + 12 }
+        return origin
     }
 
     /// Hide the label

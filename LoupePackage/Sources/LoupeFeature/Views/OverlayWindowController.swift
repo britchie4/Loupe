@@ -9,7 +9,10 @@ import Combine
 /// Custom NSWindow subclass that can become key even when borderless.
 /// Required for transparent overlay windows to receive mouse click events.
 private class OverlayWindow: NSWindow {
-    override var canBecomeKey: Bool { true }
+    /// Whether a note window is open. Clicking another element onto the note then leaves the
+    /// keyboard there.
+    var isNoteOpen: () -> Bool = { false }
+    override var canBecomeKey: Bool { !isNoteOpen() }
     override var canBecomeMain: Bool { false }
 }
 
@@ -20,21 +23,28 @@ private class OverlayWindow: NSWindow {
 @Observable
 class OverlayState {
     var highlightFrame: CGRect?
-    /// The index of the badge currently being hovered (nil if none)
-    var hoveredBadgeIndex: Int?
+    /// The badge under the pointer, by its note's id
+    var hoveredBadgeID: UUID?
     /// Annotation badges to render (observable so Canvas redraws when they change)
     var annotationBadges: [AnnotationBadge] = []
 
-    // MARK: - Region Selection State
+    var hoveredBadge: AnnotationBadge? {
+        hoveredBadgeID.flatMap { id in annotationBadges.first { $0.id == id } }
+    }
 
-    /// Whether the user is currently drawing a selection region (Shift+Drag)
-    var isDrawingRegion: Bool = false
-    /// The starting point of the region selection (in local coordinates)
-    var regionStartPoint: CGPoint?
-    /// The current selection region rectangle (in local coordinates)
-    var currentRegionRect: CGRect?
-    /// Elements currently within the selection region
-    var selectedElements: [AXElementInfo] = []
+    // MARK: What's selected
+
+    /// The box around what's picked, or around what the note that's open or pointed at is about
+    var selectionBox: CGRect?
+    /// The elements inside it when there are several, or inside the box being dragged
+    var litElements: [LitElement] = []
+    /// The box being dragged (in local coordinates)
+    var draggedBox: CGRect?
+
+    /// Everything that's selected, one frame for each element that's in view
+    var selectedFrames: [CGRect] {
+        litElements.isEmpty ? [selectionBox].compactMap { $0 } : litElements.map(\.frame)
+    }
 }
 
 /// Controller for the transparent overlay window that draws element highlights
@@ -90,6 +100,7 @@ public final class OverlayWindowController: NSWindowController {
                 removeClickMonitor()
                 // Clear highlight and hide label when deactivating
                 clearHighlight()
+                cancelSelecting()
             }
         }
     }
@@ -154,11 +165,20 @@ public final class OverlayWindowController: NSWindowController {
     /// Mouse moves and clicks within these windows will be passed through.
     private var exclusionWindows: [NSWindow] = []
 
-    /// Guards against double-processing when click handling is deferred
-    private var isPendingPopoverClick = false
+    // MARK: Picking elements
 
-    /// What the note being written keeps about its element, once it has been read
-    private var newNoteContext: (elementID: UUID, context: AccessibilityInspector.NoteContext)?
+    /// What the new note will be about: the element that was clicked, or everything picked so far
+    private var selection: NoteSelection
+    /// The mouse button is down on the inspected app. Letting go makes it a click or a box.
+    private var press: Press?
+    /// A box that was let go of, while the last of what it touches is still being read
+    private var finishingBox: Press?
+    /// Everything that would be picked if the box ended now
+    private var boxed: [PickedElement] = []
+    /// ⌘ or ⇧ is held, so a click or a box adds to what's picked
+    private var isAddKeyDown = false
+    /// The element whose name the pointer is over in the note window
+    private var pointedElementID: UUID?
 
     /// Container view that wraps NSHostingView (unflipped, for correct popover positioning)
     private var containerView: NSView?
@@ -217,6 +237,7 @@ public final class OverlayWindowController: NSWindowController {
         self.settings = settings
         self.noteLocator = noteLocator
         self.appIsMenuBarOnly = targetApp.isMenuBarOnlyNow
+        self.selection = NoteSelection(read: inspector.readDetails)
 
         // Create a transparent, borderless window (using custom subclass for click support)
         let window = OverlayWindow(
@@ -242,10 +263,16 @@ public final class OverlayWindowController: NSWindowController {
         setupWorkspaceObservers()
         startSurfaceTracking()
         stopKey.onPress = { [weak self] in
-            self?.onRequestCollapse?()
+            self?.handleEscape()
         }
         menuNoteKey.onPress = { [weak self] in
             self?.captureUnderPointer()
+        }
+        popoverController.takesMissedPick = { [weak self] location in
+            self?.pickMissedClick(at: location) ?? false
+        }
+        window.isNoteOpen = { [weak self] in
+            self?.popoverController.isOpen ?? false
         }
 
         notesSubscription = annotationStore.$annotations
@@ -359,9 +386,8 @@ public final class OverlayWindowController: NSWindowController {
         let overlayView = OverlayView(
             overlayState: overlayState,
             onMouseMoved: { [weak self] location in self?.handleMouseMoved(location) },
-            onMouseClicked: { [weak self] in self?.handleMouseClicked() },
-            onBadgeOpen: { [weak self] badgeId in self?.openNote(id: badgeId) },
-            onEscape: { [weak self] in self?.onRequestCollapse?() }
+            onBadgeOpen: { [weak self] noteID in self?.openNote(id: noteID) },
+            onEscape: { [weak self] in self?.handleEscape() }
         )
 
         // Create a container view to wrap NSHostingView
@@ -422,7 +448,8 @@ public final class OverlayWindowController: NSWindowController {
         guard let displayLink else { return }
         let wantsEveryFrame = Self.followsEveryFrame(
             isMenuOpen: menuSurface != nil,
-            isMouseButtonDown: NSEvent.pressedMouseButtons != 0,
+            // A press on the overlay is a click or a box, which doesn't move the window
+            isMouseButtonDown: NSEvent.pressedMouseButtons != 0 && press == nil,
             smoothTrackingEnd: smoothTrackingEnd,
             now: Date()
         )
@@ -492,12 +519,16 @@ public final class OverlayWindowController: NSWindowController {
                 // This prevents highlighting Loupe's own UI elements while allowing
                 // users to interact with Loupe's main window
                 Task { @MainActor in
+                    // Pressing the mouse button is what brings Loupe forward, and what was
+                    // highlighted then is what the click is about
+                    guard self?.press == nil else { return }
                     self?.clearHighlight()
                 }
             } else {
                 // Some other app (not target, not Loupe) became active - hide everything
                 Task { @MainActor in
                     self?.clearHighlight()
+                    self?.cancelSelecting()
                     self?.popoverController.dismiss(animated: false)
                     self?.window?.orderOut(nil)
                 }
@@ -549,6 +580,7 @@ public final class OverlayWindowController: NSWindowController {
         // A menu may have opened, or inspecting stopped, while the app was answering
         guard !isClosed, let frame else { return }
         if appWindowFrame != frame {
+            if let old = appWindowFrame { selection.windowDidMove(from: old, to: frame) }
             appWindowFrame = frame
             smoothTrackingEnd = Date(timeIntervalSinceNow: Self.smoothTrackingTail)
             updateTrackingSpeed()
@@ -626,42 +658,110 @@ public final class OverlayWindowController: NSWindowController {
         let surface = menuSurface
         // Menu notes stay where they were made, so only window notes need the window's frame
         let currentWindowFrame = surface == nil ? appWindowFrame : nil
-        let placed: [(annotation: Annotation, elementFrame: CGRect, corner: CGPoint)] = annotationStore.annotations.compactMap { annotation in
-            guard isInDropdown(annotation) == (surface != nil) else {
-                return nil
-            }
-            // Where the element is now (it may have moved since the note was made), else where it was
-            let elementFrame = noteLocator?.frame(for: annotation, currentWindowFrame: currentWindowFrame)
-                ?? annotation.elementFrame(currentWindowFrame: currentWindowFrame)
+        var badges = annotationStore.annotations.compactMap { annotation -> AnnotationBadge? in
+            guard isInDropdown(annotation) == (surface != nil) else { return nil }
             // Only notes on the menu that's open, not another one that happens to be closed
             if surface != nil, !notesInOpenMenu.contains(annotation.id) { return nil }
-            guard let localFrame = convertAXFrameToLocal(elementFrame) else { return nil }
-
-            // Each badge starts at the top-right corner of its element
-            return (annotation, elementFrame, CGPoint(x: localFrame.maxX - 10, y: localFrame.minY + 10))
+            return badge(for: annotation, currentWindowFrame: currentWindowFrame, isInMenu: surface != nil)
         }
         // Notes on the same element would all land on that one corner, hiding all but one
-        let positions = Self.spreadBadgePositions(placed.map(\.corner))
-
-        let badges = zip(placed, positions).map { item, badgePosition in
-            let (annotation, elementFrame, _) = item
-            return AnnotationBadge(
-                id: annotation.id,
-                number: annotation.badgeNumber,
-                position: badgePosition,
-                text: annotation.text,
-                elementName: annotation.displayLabel(style: settings.namingStyle),
-                status: annotation.status,
-                statusLabel: NoteAttention(note: annotation).label,
-                elementFrameAX: elementFrame,
-                isElementMissing: noteLocator?.isMissing(annotation.id) ?? false,
-                openHint: surface != nil ? Self.menuOpenHint : Self.clickToOpenHint
-            )
+        for (index, position) in Self.spreadBadgePositions(badges.map(\.position)).enumerated() {
+            badges[index].position = position
         }
         // Runs several times a second, so redraw only when a badge actually changed
         if badges != overlayState.annotationBadges { overlayState.annotationBadges = badges }
+        updateSelection()
         // Keep an open note window's "can't find this element" line in step with its badge
-        popoverController.elementsMissingDidChange(Set(badges.filter(\.isElementMissing).map(\.id)))
+        popoverController.elementsMissingDidChange(Set(badges.flatMap(\.elements).filter(\.isMissing).map(\.id)))
+    }
+
+    /// A note's number, on the corner of what the note is about
+    private func badge(for annotation: Annotation, currentWindowFrame: CGRect?, isInMenu: Bool) -> AnnotationBadge? {
+        let elements = annotation.elements.map { element in
+            // Where the element is now (it may have moved since the note was made), else where it was
+            let location = noteLocator?.locations[element.id] ?? NoteElementLocation(element: element)
+            return AnnotationBadge.Element(
+                id: element.id,
+                frameAX: location.frame(currentWindowFrame: currentWindowFrame),
+                isMissing: location.isMissing,
+                isStacked: element.isStacked
+            )
+        }
+        let marked = AnnotationBadge.located(elements).compactMap { element in
+            convertAXFrameToLocal(element.frameAX).map { (frame: $0, isStacked: element.isStacked) }
+        }
+        guard let window, !marked.isEmpty else { return nil }
+        return AnnotationBadge(
+            id: annotation.id,
+            number: annotation.badgeNumber,
+            position: Self.badgePosition(on: marked, in: window.frame.size),
+            text: annotation.text,
+            elementName: annotation.displayLabel(style: settings.namingStyle),
+            status: annotation.status,
+            statusLabel: NoteAttention(note: annotation).label,
+            elements: elements,
+            missingNotice: Self.missingNotice(missing: elements.filter(\.isMissing).count, of: elements.count),
+            openHint: isInMenu ? Self.menuOpenHint : Self.clickToOpenHint
+        )
+    }
+
+    /// How far the box is from the elements in it when there are several, so their own outlines
+    /// have room
+    nonisolated static let groupMargin: CGFloat = 6
+
+    /// The box around what's selected: just outside it, and inside the window, so its outline
+    /// shows on every side. Nil when none of it is in view.
+    /// - Parameters: Both in overlay-local coordinates
+    nonisolated static func selectionBox(around elements: [CGRect], in overlay: CGSize) -> CGRect? {
+        let window = CGRect(origin: .zero, size: overlay)
+        let inView = elements.reduce(CGRect.null) { $0.union($1) }.intersection(window)
+        guard !inView.isEmpty else { return nil }
+        let margin = elements.count > 1 ? groupMargin : 2
+        let box = inView.insetBy(dx: -margin, dy: -margin).intersection(window.insetBy(dx: 3, dy: 3))
+        return box.isEmpty ? nil : box
+    }
+
+    /// Where a note's number goes: on the top-right corner of the box around its element, clear of
+    /// the words in it. With several elements it's on the one nearest the box's corner, since the
+    /// corner itself can be empty, or over something the note isn't about.
+    /// - Parameters: Both in overlay-local coordinates
+    nonisolated static func badgePosition(on elements: [(frame: CGRect, isStacked: Bool)], in overlay: CGSize) -> CGPoint {
+        let window = CGRect(origin: .zero, size: overlay)
+        let inView = elements
+            .map { (frame: $0.frame.intersection(window), isStacked: $0.isStacked) }
+            .filter { !$0.frame.isEmpty }
+        let area = inView.map(\.frame).reduce(CGRect.null) { $0.union($1) }
+        func distance(_ frame: CGRect) -> CGFloat { hypot(area.maxX - frame.maxX, frame.minY - area.minY) }
+        guard let element = inView.min(by: { distance($0.frame) < distance($1.frame) }) else {
+            // Nothing's in view, so the number isn't either
+            let area = elements.map(\.frame).reduce(CGRect.null) { $0.union($1) }
+            return CGPoint(x: area.maxX, y: area.minY)
+        }
+        let frame = element.frame
+        var position = CGPoint(x: frame.maxX + 2, y: frame.minY - 2)
+        if element.isStacked {
+            // On a line between two rows it wouldn't be clear which one it's about, so it goes inside
+            let inset = min(10, frame.height / 2)
+            position = CGPoint(x: frame.maxX - inset, y: frame.minY + inset)
+        } else if frame.width > frame.height * 1.5 {
+            // A short line of text ends right at its edge, and the number would hide the last letter
+            position.x += min(8, max(0, 24 - frame.height))
+        }
+        // Far enough inside the window to be whole
+        let radius = AnnotationBadge.size / 2 + 3
+        return CGPoint(
+            x: max(radius, min(position.x, overlay.width - radius)),
+            y: max(radius, min(position.y, overlay.height - radius))
+        )
+    }
+
+    /// What a badge's tooltip says while Loupe can't find some of what its note is about
+    nonisolated static func missingNotice(missing: Int, of count: Int) -> String? {
+        guard missing > 0 else { return nil }
+        if count == 1 { return "Can't find this element on screen right now" }
+        return missing == count
+            ? "Can't find these elements on screen right now"
+            : "Can't find \(missing) of these \(count) elements on screen right now"
     }
 
     /// Give every badge its own spot when several notes share an element. Badges arrive oldest
@@ -692,50 +792,28 @@ public final class OverlayWindowController: NSWindowController {
     /// Install application-level event monitor to capture mouse clicks.
     /// This bypasses view hierarchy hit-testing issues with transparent overlay windows.
     private func installClickMonitor() {
-        clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in
-            guard let self = self,
-                  let window = self.window,
-                  self.isInspectionActive else {
-                return event
+        clickMonitor = NSEvent.addLocalMonitorForEvents(
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged]
+        ) { [weak self] event in
+            guard let self, self.isInspectionActive else { return event }
+            switch event.type {
+            case .leftMouseDown: self.mouseDown(at: Self.screenLocation(of: event), adds: Self.isAddKey(event.modifierFlags))
+            case .leftMouseDragged: self.mouseDragged(to: Self.screenLocation(of: event))
+            case .leftMouseUp: self.mouseUp()
+            default: self.addKeyMayHaveChanged()
             }
-
-            // When popover is active, don't consume clicks - let them reach the popover panel
-            // (The popover's own click monitor handles click-outside behavior)
-            guard !self.isPopoverActive else {
-                return event
-            }
-
-            // Pass through clicks in exclusion zones (e.g., toolbar)
-            let mouseLocation = NSEvent.mouseLocation
-            if self.isLocationInExclusionZone(mouseLocation) {
-                return event
-            }
-
-            // Check if click is within our window using mouse location in screen coordinates
-            if window.frame.contains(mouseLocation) {
-                // Only capture click if target app's window is frontmost at this position
-                // Otherwise, pass through so user can interact with the window in front
-                if self.isTargetAppWindowFrontmostAt(mouseLocation) {
-                    guard !self.isPendingPopoverClick else { return event }
-                    self.isPendingPopoverClick = true
-
-                    // IMPORTANT: Do NOT consume the click (return nil). On macOS 14+,
-                    // NSApp.activate() only succeeds when macOS registers recent user
-                    // interaction with the app's windows. If we consume the click, it
-                    // never reaches the window and activation is silently declined.
-                    // Instead, let the click through and defer handling to the next
-                    // run loop cycle, by which time the app should be active.
-                    NSApp.activate()
-
-                    DispatchQueue.main.async {
-                        self.isPendingPopoverClick = false
-                        self.handleMouseClicked(event: event)
-                    }
-                    return event  // Let click reach the window for activation
-                }
-            }
-            return event  // Pass through clicks outside our window or when another window is in front
+            // IMPORTANT: Do NOT consume the click (return nil). On macOS 14+,
+            // NSApp.activate() only succeeds when macOS registers recent user
+            // interaction with the app's windows. If we consume the click, it
+            // never reaches the window and activation is silently declined.
+            return event
         }
+    }
+
+    /// Where a click or drag happened. In a quick drag the pointer has already moved on by the
+    /// time Loupe hears about it, so asking where it is now would start the box in the wrong place.
+    private static func screenLocation(of event: NSEvent) -> NSPoint {
+        event.window?.convertPoint(toScreen: event.locationInWindow) ?? event.locationInWindow
     }
 
     /// Remove the click event monitor when inspection mode is deactivated
@@ -747,15 +825,22 @@ public final class OverlayWindowController: NSWindowController {
     }
 
     private func handleMouseMoved(_ screenLocation: NSPoint) {
-        // Block hover highlighting while popover is active (modal state)
-        guard !isPopoverActive else { return }
+        // Block hover highlighting while popover is active (modal state), except to show what
+        // ⌘-click would add to the note
+        guard !isPopoverActive || isPicking else { return }
 
-        if let point = updateHover(at: screenLocation) {
-            isPointerOverApp = true
-            readElement(at: point)
-        } else {
+        guard let point = updateHover(at: screenLocation) else {
             clearHighlight()
+            return
         }
+        if isAddKeyDown, let picked = selection.element(at: point) {
+            // Already lit, and a click takes it off again
+            clearHighlight()
+            showLabel(for: [picked], hint: Self.removeHint)
+            return
+        }
+        isPointerOverApp = true
+        readElement(at: point)
     }
 
     /// Work out what the pointer is over, without asking the inspected app anything, and note
@@ -763,31 +848,37 @@ public final class OverlayWindowController: NSWindowController {
     /// - Returns: Where to read the app's element (AX coordinates), or nil when the pointer is
     ///   over a badge, Loupe's toolbar, another app or nothing
     private func updateHover(at screenLocation: NSPoint) -> CGPoint? {
-        overlayState.hoveredBadgeIndex = nil
-
-        // Not over an exclusion zone (e.g., toolbar)
-        guard !isLocationInExclusionZone(screenLocation) else { return nil }
-
-        // screenLocation is already in screen coordinates (bottom-left origin)
-        // from NSEvent.mouseLocation - no window conversion needed
-
-        // Only within our overlay window (which is sized to match the target app's window),
-        // and only where no other app's window is covering it
-        guard let window, window.frame.contains(screenLocation),
-              isTargetAppWindowFrontmostAt(screenLocation) else { return nil }
-
-        // Check if hovering over any badge
-        if let localPoint = convertScreenToLocal(screenLocation),
-           // Later badges are drawn on top, so where two overlap the top one wins
-           let index = overlayState.annotationBadges.lastIndex(where: { $0.hitTestRect.contains(localPoint) }) {
-            overlayState.hoveredBadgeIndex = index
+        guard isOverTargetApp(screenLocation) else {
+            setHoveredBadge(nil)
             return nil
         }
+        // While picking, badges don't get in the way of the elements they sit on.
+        // Later badges are drawn on top, so where two overlap the top one wins.
+        let localPoint = isAddKeyDown ? nil : convertScreenToLocal(screenLocation)
+        let badge = localPoint.flatMap { point in
+            overlayState.annotationBadges.last { $0.hitTestRect.contains(point) }
+        }
+        setHoveredBadge(badge?.id)
+        return badge == nil ? axPoint(screenLocation) : nil
+    }
 
-        // Convert to AX coordinate system (flip Y using primary screen height)
-        let primaryHeight = NSScreen.primaryScreenHeight
-        guard primaryHeight > 0 else { return nil }
-        return CGPoint(x: screenLocation.x, y: primaryHeight - screenLocation.y)
+    /// Whether a click here would be on the inspected app: within the overlay, which is sized to
+    /// match the app's window, and not on Loupe's toolbar or a window in front of the app's
+    private func isOverTargetApp(_ screenLocation: NSPoint) -> Bool {
+        guard let window, window.frame.contains(screenLocation) else { return false }
+        return !isLocationInExclusionZone(screenLocation) && isTargetAppWindowFrontmostAt(screenLocation)
+    }
+
+    private func setHoveredBadge(_ id: UUID?) {
+        guard overlayState.hoveredBadgeID != id else { return }
+        overlayState.hoveredBadgeID = id
+        // Pointing at a note's number shows what the note is about
+        updateSelection()
+    }
+
+    /// Convert a screen point (AppKit, bottom-left origin) to AX coordinates (top-left origin)
+    private func axPoint(_ screenPoint: NSPoint) -> CGPoint {
+        CGPoint(x: screenPoint.x, y: NSScreen.primaryScreenHeight - screenPoint.y)
     }
 
     /// Read the element at a point off the main thread, then highlight it
@@ -807,8 +898,9 @@ public final class OverlayWindowController: NSWindowController {
 
     /// Highlight the element under the pointer and show its name beside it
     private func showHighlight(for element: AXElementInfo?) {
-        // The pointer may have left the app, or a note window opened, while it was being read
-        guard !isClosed, isPointerOverApp, !isPopoverActive else { return }
+        // The pointer may have left the app, a box started, or a note window opened, while it was
+        // being read
+        guard !isClosed, isPointerOverApp, box == nil, !isPopoverActive || isPicking else { return }
         inspector.setCurrentElement(element)
         guard let element else {
             overlayState.highlightFrame = nil
@@ -823,8 +915,7 @@ public final class OverlayWindowController: NSWindowController {
                 for: element,
                 highlightFrame: screenFrame,
                 namingStyle: settings.namingStyle,
-                // In a menu a click chooses the item, so say how to add a note instead
-                hint: menuSurface != nil ? Self.menuNoteHint : nil
+                hint: hoverHint
             )
         }
     }
@@ -854,31 +945,40 @@ public final class OverlayWindowController: NSWindowController {
     private func deleteAnnotation(id: UUID) {
         annotationStore.removeAnnotation(id: id)
         updateAnnotationBadges()
-        overlayState.hoveredBadgeIndex = nil
+        setHoveredBadge(nil)
     }
 
     /// Open a saved note to edit it, read replies, or delete it
-    /// - Parameter elementFrameAX: Where to open it, when the caller knows where the badge was
+    /// - Parameter areaAX: Where to open it, when the caller knows what the badge was on
     ///   (a menu can close between pressing Space on a badge and the window opening)
-    private func openNote(id: UUID, elementFrameAX: CGRect? = nil) {
+    private func openNote(id: UUID, areaAX: CGRect? = nil) {
         guard !isPopoverActive,
               let note = annotationStore.annotations.first(where: { $0.id == id }) else {
             return
         }
-        // A note inside a closed menu has no badge on screen: open it at its menu bar icon
-        let badge = overlayState.annotationBadges.first(where: { $0.id == id })
-        guard let elementScreenFrame = convertAXFrameToScreen(elementFrameAX ?? badge?.elementFrameAX ?? frameForNoteWithoutBadge(note)) else {
+        cancelSelecting()
+
+        // Beside everything the note is about, as far as Loupe can find it. A note inside a
+        // closed menu has no badge on screen: open it at its menu bar icon.
+        let badge = overlayState.annotationBadges.first { $0.id == id }
+        let area = areaAX ?? badge?.areaAX ?? frameForNoteWithoutBadge(note)
+        guard var elementScreenFrame = convertAXFrameToScreen(area) else {
             return
         }
+        if note.isGroup { elementScreenFrame = elementScreenFrame.insetBy(dx: -Self.groupMargin, dy: -Self.groupMargin) }
 
-        overlayState.hoveredBadgeIndex = nil
+        setHoveredBadge(nil)
         isPopoverActive = true
 
         popoverController.showNote(
             note,
             forElementFrame: elementScreenFrame,
-            preferredEdge: preferredPopoverEdge(for: elementScreenFrame),
+            preferredEdge: note.isGroup ? edgeWithRoom(beside: elementScreenFrame) : preferredPopoverEdge(for: elementScreenFrame),
             summary: NoteElementSummary(annotation: note),
+            onPointAtElement: { [weak self] elementID in
+                self?.pointedElementID = elementID
+                self?.updateSelection()
+            },
             onEdit: { [weak self] text in
                 guard let self else { return nil }
                 self.annotationStore.updateAnnotation(id: id, text: text)
@@ -895,11 +995,38 @@ public final class OverlayWindowController: NSWindowController {
                 self?.deleteAnnotation(id: id)
             },
             onDismiss: { [weak self] in
-                self?.isPopoverActive = false
+                self?.noteWindowDidClose()
             }
         )
-        popoverController.elementsMissingDidChange(badge?.isElementMissing == true ? [id] : [])
+        updateSelection()
+        popoverController.elementsMissingDidChange(Set((badge?.elements ?? []).filter(\.isMissing).map(\.id)))
         onNoteOpened?(id)
+    }
+
+    private func noteWindowDidClose() {
+        isPopoverActive = false
+        // A box may still be on its way to the note that was open
+        cancelBox()
+        startOver()
+    }
+
+    /// Which side of a group the note window opens on, so it doesn't cover what the note is about
+    private func edgeWithRoom(beside area: CGRect) -> NSRectEdge {
+        let screen = NSScreen.screen(containing: area) ?? window?.screen ?? NSScreen.main
+        return Self.edgeWithRoom(beside: area, in: screen?.visibleFrame ?? .zero)
+    }
+
+    /// The first side with room for a note window: right, left, below, then above. The right
+    /// again when none has any, since the window then has to cover something.
+    /// - Parameters: Both in AppKit screen coordinates (bottom-left origin)
+    nonisolated static func edgeWithRoom(beside area: CGRect, in visible: CGRect) -> NSRectEdge {
+        // A little more than the note window and its gap take
+        let needed = CGSize(width: 356, height: 270)
+        if visible.maxX - area.maxX >= needed.width { return .maxX }
+        if area.minX - visible.minX >= needed.width { return .minX }
+        if area.minY - visible.minY >= needed.height { return .maxY }
+        if visible.maxY - area.maxY >= needed.height { return .minY }
+        return .maxX
     }
 
     /// Pick which side of an element the popover opens on, so it stays on screen
@@ -920,80 +1047,380 @@ public final class OverlayWindowController: NSWindowController {
         }
     }
 
-    private func handleMouseClicked(event: NSEvent? = nil) {
-        // Block new clicks while popover is active (modal state)
-        // The popover's click monitor handles clicks and shows wiggle animation
-        guard !isPopoverActive else { return }
+    // MARK: - Clicks and Boxes
 
-        // If hovering over a badge, open that note instead of creating a new one
-        if let hoveredIndex = overlayState.hoveredBadgeIndex {
-            let badge = overlayState.annotationBadges[hoveredIndex]
-            openNote(id: badge.id)
-            return
-        }
+    /// One press of the mouse button on the inspected app, from going down to letting go
+    @MainActor
+    private final class Press {
+        /// Where the button went down, and where the pointer has got to (screen coordinates)
+        let start: NSPoint
+        var end: NSPoint
+        /// ⌘ or ⇧ was held, so this adds to what's picked
+        let adds: Bool
+        /// The element under the pointer when the button went down
+        let element: Task<AXElementInfo?, Never>
+        /// Reads what the box touches, once the press has turned into one
+        var scan: WindowScan?
 
-        // Usually the highlighted element is the one clicked
-        if !isReadingElement {
-            guard let element = inspector.currentElement else { return }
-            showNewNote(for: element)
-            return
-        }
-        // The pointer only just got here and the highlight hasn't caught up, so read this spot
-        guard let point = updateHover(at: NSEvent.mouseLocation) else { return }
-        Task { [weak self, inspector] in
-            guard let element = await inspector.readElement(at: point).element else { return }
-            self?.showHighlight(for: element)
-            self?.showNewNote(for: element)
+        init(at point: NSPoint, adds: Bool, element: Task<AXElementInfo?, Never>) {
+            start = point
+            end = point
+            self.adds = adds
+            self.element = element
         }
     }
 
-    /// Open the window for writing a new note on an element
-    /// - Parameter context: What the note keeps about the element, if it has been read already.
-    ///   Otherwise it's read while the person writes.
-    private func showNewNote(for element: AXElementInfo, context: AccessibilityInspector.NoteContext? = nil) {
-        guard !isClosed, !isPopoverActive, let elementScreenFrame = convertAXFrameToScreen(element.frame) else {
+    /// How far the pointer moves with the button down before a click turns into a box
+    nonisolated static let boxThreshold: CGFloat = 4
+
+    /// The box being dragged, or just let go of
+    private var box: Press? { press?.scan != nil ? press : finishingBox }
+
+    /// The mouse button went down. On the inspected app that starts a click or a box; anywhere
+    /// else (the toolbar, a window in front) it isn't the overlay's.
+    private func mouseDown(at location: NSPoint, adds: Bool) {
+        addKeyMayHaveChanged()
+        // The popover's own click monitor handles click-outside behavior
+        guard !isPopoverActive || isPicking, isOverTargetApp(location) else { return }
+
+        cancelBox()
+        NSApp.activate()
+
+        // Which badge is under the click itself. The one last pointed at may have moved since,
+        // or the pointer may have left it faster than Loupe heard.
+        _ = updateHover(at: location)
+        if !adds, let badge = overlayState.hoveredBadge {
+            // Deferred to the next run loop cycle, by which time the app should be active
+            DispatchQueue.main.async { [weak self] in self?.openNote(id: badge.id) }
             return
         }
-        newNoteContext = context.map { (element.id, $0) }
-        if context == nil {
-            Task { [weak self, inspector] in
-                let context = await inspector.readNoteContext(for: element)
-                self?.newNoteContext = (element.id, context)
+
+        // Usually the highlighted element is the one clicked. If the pointer only just got here
+        // and the highlight hasn't caught up, read this spot.
+        let element: Task<AXElementInfo?, Never>
+        if isPointerOverApp, !isReadingElement, overlayState.highlightFrame != nil, let current = inspector.currentElement {
+            element = Task { current }
+        } else {
+            let point = axPoint(location)
+            element = Task { [inspector] in await inspector.readElement(at: point).element }
+        }
+        press = Press(at: location, adds: adds, element: element)
+        applyMouseHandling()
+    }
+
+    private func mouseDragged(to location: NSPoint) {
+        guard let press else { return }
+        press.end = location
+        if press.scan == nil {
+            guard hypot(press.end.x - press.start.x, press.end.y - press.start.y) >= Self.boxThreshold else { return }
+            clearHighlight()
+            press.scan = inspector.scanWindow(at: axPoint(press.start)) { [weak self, weak press] in
+                // More of the window has been read, so the box may catch more
+                if let self, let press, self.box === press { self.updateBox() }
             }
         }
+        updateBox()
+    }
 
-        let preferredEdge = preferredPopoverEdge(for: elementScreenFrame)
+    private func mouseUp() {
+        guard let press else { return }
+        self.press = nil
+        if let scan = press.scan {
+            finishBox(press, scan: scan)
+        } else {
+            finishClick(press)
+        }
+        applyMouseHandling()
+    }
+
+    /// What the box covers, in AX coordinates
+    private func area(of box: Press) -> CGRect {
+        BoxRules.box(from: axPoint(box.start), to: axPoint(box.end))
+    }
+
+    /// What a box catches, from what's been read so far
+    private func caught(by box: Press) -> [PickedElement] {
+        (box.scan?.caught(by: area(of: box)) ?? []).map { PickedElement($0, windowFrame: appWindowFrame) }
+    }
+
+    /// Draw the box, light up what it catches so far and say what that is
+    private func updateBox() {
+        guard let box, let window else { return }
+        // Kept inside the window, so its outline shows on every side
+        let visible = CGRect(origin: .zero, size: window.frame.size).insetBy(dx: 1, dy: 1)
+        overlayState.draggedBox = convertAXFrameToLocal(area(of: box))?.intersection(visible)
+        boxed = NoteSelection.adding(caught(by: box), to: selection.elements)
+        updateSelection()
+        showLabel(for: boxed, besidePointer: true)
+    }
+
+    /// Pick what the box caught, once the last of what it touches has been read
+    private func finishBox(_ box: Press, scan: WindowScan) {
+        finishingBox = box
+        Task { [weak self] in
+            guard let area = self?.area(of: box) else { return }
+            await scan.settle(for: area)
+            // Escape, another app coming forward or a new press may have ended it in the meantime
+            guard let self, self.finishingBox === box else { return }
+            let caught = self.caught(by: box)
+            self.cancelBox()
+            self.selection.add(caught)
+            self.selectionDidChange()
+        }
+    }
+
+    /// Take the box down without picking anything
+    private func cancelBox() {
+        guard let box else { return }
+        box.scan?.cancel()
+        finishingBox = nil
+        press = nil
+        boxed = []
+        overlayState.draggedBox = nil
+        elementLabelController.hide()
+        updateSelection()
+    }
+
+    private func finishClick(_ press: Press) {
+        // With ⌘ or ⇧, clicking something that's picked takes it off again
+        if press.adds, let picked = selection.element(at: axPoint(press.start)) {
+            unpick(picked.id)
+            return
+        }
+        let selection = selection
+        Task { [weak self] in
+            guard let element = await press.element.value,
+                  // The picks this was for may have been cancelled, or become a note
+                  let self, !self.isClosed, self.selection === selection,
+                  press.adds || (selection.isEmpty && !self.isPopoverActive) else { return }
+            selection.add([PickedElement(element)])
+            self.selectionDidChange()
+        }
+    }
+
+    /// A ⌘-click that came so soon after the key that the overlay couldn't take it. It went to
+    /// the app below, but it was still meant for the note.
+    /// - Returns: Whether it was on the inspected app, so meant for the note at all
+    private func pickMissedClick(at location: NSPoint) -> Bool {
+        guard isOverTargetApp(location) else { return false }
+        let point = axPoint(location)
+        let element = Task { [inspector] in await inspector.readElement(at: point).element }
+        finishClick(Press(at: location, adds: true, element: element))
+        return true
+    }
+
+    // MARK: - Picking Several Elements
+
+    /// ⌘ and ⇧ both add to what's picked, as they do in Finder and in drawing apps
+    nonisolated static func isAddKey(_ flags: NSEvent.ModifierFlags) -> Bool {
+        flags.contains(.command) || flags.contains(.shift)
+    }
+
+    /// A click or a box would add to the note that's being written
+    private var isPicking: Bool {
+        popoverController.canPickMore && (isAddKeyDown || press != nil)
+    }
+
+    /// Light up what's picked, and let the overlay take clicks, while ⌘ or ⇧ is held. When it's
+    /// let go, the note opens on what was picked.
+    private func addKeyMayHaveChanged() {
+        let isDown = isInspectionActive && menuSurface == nil && Self.isAddKey(NSEvent.modifierFlags)
+        guard isDown != isAddKeyDown else { return }
+        isAddKeyDown = isDown
+        applyMouseHandling()
+        // Its tooltip would be in the way, and a click now picks the element under it
+        if isDown { setHoveredBadge(nil) }
+
+        if !isDown, isPopoverActive {
+            // The highlight was only showing what a click would add
+            clearHighlight()
+        } else if !isDown, !selection.isEmpty, box == nil {
+            openNewNote()
+        } else if overlayState.highlightFrame != nil {
+            // Same element, but its label says something else now
+            showHighlight(for: inspector.currentElement)
+        }
+    }
+
+    /// More or fewer elements are picked: light them up, and open the note or bring it up to date
+    private func selectionDidChange() {
+        if selection.elements.count > 1 { settings.hasPickedSeveral = true }
+        updateSelection()
+        if isPopoverActive {
+            elementLabelController.hide()
+            popoverController.elementsDidChange(newNoteSummary)
+        } else if isAddKeyDown {
+            clearHighlight()
+            showLabel(for: selection.elements, hint: letGoHint, besidePointer: true)
+        } else {
+            openNewNote()
+        }
+    }
+
+    /// Take an element off the new note
+    private func unpick(_ id: UUID) {
+        // A note has to be about something, so taking the last one off closes it
+        if isPopoverActive, selection.elements.count == 1 {
+            popoverController.dismissUnlessTyping()
+            return
+        }
+        selection.remove(id)
+        selectionDidChange()
+    }
+
+    /// Forget what's picked
+    private func startOver() {
+        selection = NoteSelection(read: inspector.readDetails)
+        pointedElementID = nil
+        updateSelection()
+    }
+
+    /// Let go of a box, or of picks that haven't become a note yet. A click the app hasn't
+    /// answered for yet is forgotten too.
+    private func cancelSelecting() {
+        cancelBox()
+        press = nil
+        guard !isPopoverActive else { return }
+        if !selection.isEmpty { elementLabelController.hide() }
+        startOver()
+    }
+
+    /// Escape lets go of a box or picks first, and stops inspecting when there are none
+    private func handleEscape() {
+        if box != nil || (!isPopoverActive && !selection.isEmpty) {
+            cancelSelecting()
+        } else {
+            onRequestCollapse?()
+        }
+    }
+
+    /// Show what's picked so far, or what the note that's open or pointed at is about: a box
+    /// around all of it, and an outline on each element when there are several
+    private func updateSelection() {
+        var selected: [(id: UUID, frame: CGRect, isStacked: Bool)] = []
+        let picked = box == nil ? selection.elements : boxed
+        if !picked.isEmpty {
+            // A menu closes when its note opens, so there's nothing left there to outline
+            if !isPopoverActive || popoverController.canPickMore {
+                selected = picked.map { ($0.id, $0.visibleFrame, $0.details.isStacked) }
+            }
+        } else if let noteID = popoverController.openNoteID ?? overlayState.hoveredBadgeID,
+                  let badge = overlayState.annotationBadges.first(where: { $0.id == noteID }) {
+            selected = badge.elements.filter { !$0.isMissing }.map { ($0.id, $0.frameAX, $0.isStacked) }
+        }
+
+        // Pointing at an element's name in the note window shows which one it is
+        let pointedAt = selected.contains { $0.id == pointedElementID } ? pointedElementID : nil
+        let elements = selected.compactMap { element in
+            convertAXFrameToLocal(element.frame).map { frame in
+                LitElement(
+                    frame: frame,
+                    isStacked: element.isStacked,
+                    emphasis: pointedAt == nil ? .normal : (element.id == pointedAt ? .pointedAt : .faded)
+                )
+            }
+        }
+        // The box being dragged is drawn instead until the button is let go
+        let selectionBox = box == nil ? Self.selectionBox(around: elements.map(\.frame), in: window?.frame.size ?? .zero) : nil
+        if selectionBox != overlayState.selectionBox { overlayState.selectionBox = selectionBox }
+        // One element needs no outline of its own, since the box is around it
+        let litElements = elements.count > 1 || box != nil ? elements : []
+        if litElements != overlayState.litElements { overlayState.litElements = litElements }
+    }
+
+    /// Say what's picked, or which element a click would take off
+    private func showLabel(for elements: [PickedElement], hint: String? = nil, besidePointer: Bool = false) {
+        guard !elements.isEmpty else {
+            elementLabelController.hide()
+            return
+        }
+        let text = elements.map(\.details).displayLabel(style: settings.namingStyle)
+        if besidePointer {
+            elementLabelController.show(text, hint: hint, beside: box?.end ?? NSEvent.mouseLocation)
+        } else if let frame = convertAXFrameToScreen(elements[0].visibleFrame) {
+            elementLabelController.show(text, hint: hint, above: frame)
+        }
+    }
+
+    /// The hover label's second line: how to make a note here, when a plain click isn't all there is
+    private var hoverHint: String? {
+        // In a menu a click chooses the item, so say how to add a note instead
+        if menuSurface != nil { return Self.menuNoteHint }
+        if isAddKeyDown { return Self.addHint }
+        return settings.hasPickedSeveral ? nil : Self.dragHint
+    }
+
+    private var letGoHint: String {
+        NSEvent.modifierFlags.contains(.command) ? "Let go of ⌘ to write the note" : "Let go of ⇧ to write the note"
+    }
+
+    /// Shown until the person has picked several elements once
+    nonisolated static let dragHint = "Click for one, drag for several"
+    nonisolated static let addHint = "Click to add"
+    nonisolated static let removeHint = "Click to remove"
+
+    // MARK: - New Notes
+
+    private var newNoteSummary: NoteElementSummary {
+        NoteElementSummary(elements: selection.elements.map(\.details), appName: targetApp.name)
+    }
+
+    /// Open the window for writing a new note on what's picked
+    /// - Parameter canPickMore: Whether more elements can be added while the note is written
+    private func openNewNote(canPickMore: Bool = true) {
+        guard !isClosed, !isPopoverActive, !selection.isEmpty,
+              var area = convertAXFrameToScreen(selection.area) else {
+            return
+        }
+        let isGroup = selection.elements.count > 1
+        if isGroup { area = area.insetBy(dx: -Self.groupMargin, dy: -Self.groupMargin) }
+        // What's picked stays lit instead
+        clearHighlight()
 
         // Enter modal state before showing popover
         isPopoverActive = true
 
         popoverController.showNewNote(
-            forElementFrame: elementScreenFrame,
-            preferredEdge: preferredEdge,
-            summary: NoteElementSummary(element: element, appName: targetApp.name),
-            onAdd: { [weak self] text in
-                guard let self = self else { return }
-                let context = self.newNoteContext.flatMap { $0.elementID == element.id ? $0.context : nil }
-                _ = self.annotationStore.addAnnotation(
-                    text: text,
-                    for: element,
-                    windowTitle: context?.windowTitle ?? element.windowTitle,
-                    allAttributes: context?.allAttributes,
-                    appName: self.targetApp.name,
-                    bundleIdentifier: self.targetApp.bundleIdentifier
-                )
-                self.updateAnnotationBadges()
+            forElementFrame: area,
+            preferredEdge: isGroup ? edgeWithRoom(beside: area) : preferredPopoverEdge(for: area),
+            summary: newNoteSummary,
+            canPickMore: canPickMore,
+            onRemoveElement: { [weak self] id in self?.unpick(id) },
+            onPointAtElement: { [weak self] id in
+                self?.pointedElementID = id
+                self?.updateSelection()
             },
+            onAdd: { [weak self] text in self?.addNote(text) },
             onDismiss: { [weak self] in
-                guard let self = self else { return }
-                // Exit modal state when popover closes
-                self.isPopoverActive = false
-
+                // Exit modal state when popover closes.
                 // Don't activate target app here - Loupe should retain focus
                 // for the entire inspection session. Focus is only released
                 // when the user collapses the toolbar (exits inspection mode).
+                self?.noteWindowDidClose()
             }
         )
+        updateSelection()
+    }
+
+    /// Save the new note. Everything it keeps about its elements was read while the person
+    /// typed; in a slow app the last of it may still be on the way, and the note waits for that.
+    private func addNote(_ text: String) {
+        let selection = selection
+        let store = annotationStore
+        let app = targetApp
+        Task { [weak self] in
+            let elements = await selection.finished()
+            guard let first = elements.first else { return }
+            store.addNote(
+                text,
+                on: first,
+                and: Array(elements.dropFirst()),
+                windowTitle: selection.windowTitle,
+                appName: app.name,
+                bundleIdentifier: app.bundleIdentifier
+            )
+            self?.updateAnnotationBadges()
+        }
     }
 
     // MARK: - Menus and Dropdowns
@@ -1007,8 +1434,11 @@ public final class OverlayWindowController: NSWindowController {
     /// Whether the overlay takes the mouse, and whether Loupe holds Space. Clicks pass through
     /// while a note window is open (so they reach it) and while a menu is open (so the menu
     /// keeps working); Space adds notes only in the second case.
+    ///
+    /// The one exception is ⌘ or ⇧ held while a new note is being written: then clicks add
+    /// elements to the note, and the keyboard stays in it.
     private func applyMouseHandling() {
-        window?.ignoresMouseEvents = !isInspectionActive || isPopoverActive || menuSurface != nil
+        window?.ignoresMouseEvents = !isInspectionActive || menuSurface != nil || (isPopoverActive && !isPicking)
         menuNoteKey.setRegistered(isInspectionActive && !isPopoverActive && menuSurface != nil && isPointerOverMenu)
         stopKey.setRegistered(Self.holdsEscape(
             isInspecting: isInspectionActive,
@@ -1058,6 +1488,8 @@ public final class OverlayWindowController: NSWindowController {
     private func checkMenuSurface() {
         appIsMenuBarOnly = targetApp.isMenuBarOnlyNow
         menuBarStrips = MenuBarGeometry.currentStrips()
+        // Loupe isn't told about ⌘ and ⇧ while another app has the keyboard
+        addKeyMayHaveChanged()
         let surface = isInspectionActive
             ? MenuSurfaceFinder.current(pid: targetApp.id, isMenuBarOnly: appIsMenuBarOnly, menuBarStrips: menuBarStrips)
             : nil
@@ -1080,7 +1512,8 @@ public final class OverlayWindowController: NSWindowController {
     /// Move the overlay onto an open menu, or back to the app's window when it closes
     private func menuModeDidChange() {
         clearHighlight()
-        overlayState.hoveredBadgeIndex = nil
+        cancelSelecting()
+        setHoveredBadge(nil)
         lastPointerLocation = nil
         isPointerOverMenu = false
         applyMouseHandling()
@@ -1200,13 +1633,13 @@ public final class OverlayWindowController: NSWindowController {
         // Read what's under the pointer now, not at the last mouse move
         guard let point = updateHover(at: NSEvent.mouseLocation) else {
             clearHighlight()
-            guard let badge = overlayState.hoveredBadgeIndex.map({ overlayState.annotationBadges[$0] }) else {
+            guard let badge = overlayState.hoveredBadge else {
                 NSSound.beep()
                 return
             }
             NSApp.activate()
             DispatchQueue.main.async { [weak self] in
-                self?.openNote(id: badge.id, elementFrameAX: badge.elementFrameAX)
+                self?.openNote(id: badge.id, areaAX: badge.areaAX)
             }
             return
         }
@@ -1216,10 +1649,14 @@ public final class OverlayWindowController: NSWindowController {
                 NSSound.beep()
                 return
             }
-            let context = await inspector.readNoteContext(for: element)
+            let picked = PickedElement(element)
+            let details = await inspector.readDetails(of: [picked])
             NSApp.activate()
             DispatchQueue.main.async {
-                self?.showNewNote(for: element, context: context)
+                guard let self, !self.isPopoverActive else { return }
+                self.startOver()
+                self.selection.add([picked], details: details)
+                self.openNewNote(canPickMore: false)
             }
         }
     }
@@ -1232,6 +1669,7 @@ public final class OverlayWindowController: NSWindowController {
 
         // Remove click monitor before closing
         removeClickMonitor()
+        cancelSelecting()
 
         // Take any open note window down too. Its buttons work through this controller,
         // so left behind (when the inspected app quits or relaunches) it would stay on
@@ -1273,11 +1711,11 @@ public final class OverlayWindowController: NSWindowController {
 struct OverlayView: View {
     let overlayState: OverlayState
     let onMouseMoved: (NSPoint) -> Void
-    let onMouseClicked: () -> Void
+    /// Given the note's id
     let onBadgeOpen: (UUID) -> Void
     let onEscape: () -> Void
 
-    private let badgeSize: CGFloat = 20
+    private let badgeSize = AnnotationBadge.size
     private let badgeColor = Color.loupeBadge
     private let doneColor = Color.green
     private let dismissedColor = Color.gray
@@ -1288,80 +1726,103 @@ struct OverlayView: View {
                 // Transparent background that captures events
                 Color.clear
                     .contentShape(Rectangle())
-                    .onTapGesture {
-                        onMouseClicked()
-                    }
 
                 // Highlight and badges drawing
                 Canvas { context, size in
-                    // Draw element highlight
-                    if let frame = overlayState.highlightFrame {
-                        let rect = CGRect(
-                            x: frame.origin.x - 2,
-                            y: frame.origin.y - 2,
-                            width: frame.width + 4,
-                            height: frame.height + 4
-                        )
+                    if let box = overlayState.selectionBox {
+                        drawHighlight(around: box, fill: overlayState.litElements.isEmpty ? 0.08 : 0.03, context: context)
+                    }
+                    for element in overlayState.litElements {
+                        drawLitElement(element, context: context)
+                    }
 
-                        let path = Path(roundedRect: rect, cornerRadius: 6)
+                    // The same box a click would leave around it
+                    if let frame = overlayState.highlightFrame,
+                       let box = OverlayWindowController.selectionBox(around: [frame], in: size) {
+                        drawHighlight(around: box, context: context)
+                    }
 
-                        // Draw outer glow (multiple strokes with increasing blur/opacity)
-                        context.stroke(
-                            path,
-                            with: .color(Color.loupeHighlight.opacity(0.3)),
-                            style: StrokeStyle(lineWidth: 8)
-                        )
-
-                        context.stroke(
-                            path,
-                            with: .color(Color.loupeHighlight.opacity(0.5)),
-                            style: StrokeStyle(lineWidth: 5)
-                        )
-
-                        // Draw solid coral border
-                        context.stroke(
-                            path,
-                            with: .color(Color.loupeHighlight),
-                            style: StrokeStyle(lineWidth: 2)
-                        )
-
-                        // Draw subtle fill
-                        context.fill(
-                            path,
-                            with: .color(Color.loupeHighlight.opacity(0.08))
-                        )
+                    if let box = overlayState.draggedBox {
+                        let path = Path(roundedRect: box, cornerRadius: 3)
+                        context.fill(path, with: .color(Color.loupeHighlight.opacity(0.06)))
+                        context.stroke(path, with: .color(Color.loupeHighlight), lineWidth: 1)
                     }
 
                     // Draw annotation badges
-                    for (index, badge) in overlayState.annotationBadges.enumerated() {
-                        let isHovered = overlayState.hoveredBadgeIndex == index
-                        drawBadge(context: context, badge: badge, isHovered: isHovered)
+                    for badge in overlayState.annotationBadges {
+                        drawBadge(context: context, badge: badge, isHovered: overlayState.hoveredBadgeID == badge.id)
                     }
                 }
 
                 // Overlay SwiftUI buttons for hovered badge tooltips
                 // This provides proper tooltip and click handling that Canvas can't do
-                ForEach(Array(overlayState.annotationBadges.enumerated()), id: \.element.id) { index, badge in
-                    if overlayState.hoveredBadgeIndex == index {
-                        BadgeButton(badge: badge, viewSize: geometry.size) {
-                            onBadgeOpen(badge.id)
-                        }
-                        .position(badge.position)
+                if let badge = overlayState.hoveredBadge {
+                    BadgeButton(badge: badge, elements: overlayState.selectedFrames, viewSize: geometry.size) {
+                        onBadgeOpen(badge.id)
                     }
+                    .position(badge.position)
+                    // The tooltip fades in again for each badge
+                    .id(badge.id)
                 }
             }
-            .background(MouseTrackingView(
-                onMouseMoved: onMouseMoved,
-                onMouseClicked: onMouseClicked,
-                onEscape: onEscape
-            ))
+            .background(MouseTrackingView(onMouseMoved: onMouseMoved, onEscape: onEscape))
+        }
+    }
+
+    /// The coral outline around an element
+    private func drawHighlight(around rect: CGRect, fill: Double = 0.08, context: GraphicsContext) {
+        let path = Path(roundedRect: rect, cornerRadius: 6)
+
+        // Draw outer glow (multiple strokes with increasing blur/opacity)
+        context.stroke(
+            path,
+            with: .color(Color.loupeHighlight.opacity(0.3)),
+            style: StrokeStyle(lineWidth: 8)
+        )
+
+        context.stroke(
+            path,
+            with: .color(Color.loupeHighlight.opacity(0.5)),
+            style: StrokeStyle(lineWidth: 5)
+        )
+
+        // Draw solid coral border
+        context.stroke(
+            path,
+            with: .color(Color.loupeHighlight),
+            style: StrokeStyle(lineWidth: 2)
+        )
+
+        // Draw subtle fill
+        context.fill(
+            path,
+            with: .color(Color.loupeHighlight.opacity(fill))
+        )
+    }
+
+    /// One of several elements in a box. Lighter than the box, so the box reads as one selection.
+    private func drawLitElement(_ element: LitElement, context: GraphicsContext) {
+        var context = context
+        if element.emphasis == .faded { context.opacity = 0.35 }
+        // Rows touch each other, so their outlines go inside to keep from doubling up
+        let inset = element.isStacked ? min(4, element.frame.height / 8) : 0
+        let path = Path(roundedRect: element.frame.insetBy(dx: 0, dy: inset), cornerRadius: 5)
+        context.fill(path, with: .color(Color.loupeHighlight.opacity(element.emphasis == .pointedAt ? 0.3 : 0.14)))
+        context.stroke(path, with: .color(Color.loupeHighlight.opacity(0.8)), lineWidth: element.emphasis == .pointedAt ? 2 : 1)
+    }
+
+    private func color(for status: NoteStatus) -> Color {
+        switch status {
+        case .pending, .seen: return badgeColor
+        case .done: return doneColor
+        case .dismissed: return dismissedColor
         }
     }
 
     private func drawBadge(context: GraphicsContext, badge: AnnotationBadge, isHovered: Bool) {
-        // A badge whose element can't be found is faded until the element turns up again
+        // A badge is faded while none of what its note is about can be found
         var context = context
-        if badge.isElementMissing {
+        if badge.isMissing {
             context.opacity = isHovered ? 0.8 : 0.5
         }
 
@@ -1374,13 +1835,7 @@ struct OverlayView: View {
 
         // Circle color shows the note's status
         let circlePath = Path(ellipseIn: badgeRect)
-        let fillColor: Color
-        switch badge.status {
-        case .pending, .seen: fillColor = badgeColor
-        case .done: fillColor = doneColor
-        case .dismissed: fillColor = dismissedColor
-        }
-        context.fill(circlePath, with: .color(fillColor))
+        context.fill(circlePath, with: .color(color(for: badge.status)))
 
         // White border for visibility, thicker when hovered
         context.stroke(circlePath, with: .color(.white), lineWidth: isHovered ? 3 : 2)
@@ -1412,51 +1867,116 @@ struct OverlayView: View {
 
 private struct BadgeButton: View {
     let badge: AnnotationBadge
+    /// What its note is about, in overlay-local coordinates
+    let elements: [CGRect]
     let viewSize: CGSize
     let onOpen: () -> Void
 
-    @State private var isHovered = false
-
-    /// Determine if tooltip should appear on the left side of the badge
-    /// to avoid going off-screen on the right edge
-    private var shouldShowTooltipOnLeft: Bool {
-        let tooltipMaxWidth: CGFloat = 320
-        let tooltipOffset: CGFloat = 30
-        let rightEdgeBuffer: CGFloat = 20
-
-        // Check if there's enough space on the right
-        let spaceOnRight = viewSize.width - badge.position.x
-        return spaceOnRight < (tooltipMaxWidth + tooltipOffset + rightEdgeBuffer)
-    }
+    @State private var isShowingTooltip = false
 
     var body: some View {
         Button(action: onOpen) {
             Color.clear
-                .frame(width: 24, height: 24)
+                .frame(width: AnnotationBadge.size + 4, height: AnnotationBadge.size + 4)
                 .contentShape(Circle())
         }
         .buttonStyle(.plain)
-        .onHover { hovering in
-            withAnimation(.easeOut(duration: 0.18)) {
-                isHovered = hovering
-            }
+        // The button is only here while the pointer is on the badge, so there's nothing to wait
+        // for. `onHover` can miss a pointer that was there first, and the tooltip never showed.
+        .onAppear {
+            withAnimation(.easeOut(duration: 0.18)) { isShowingTooltip = true }
         }
-        .overlay(alignment: shouldShowTooltipOnLeft ? .trailing : .leading) {
-            if isHovered {
-                BadgeTooltipView(badge: badge)
-                    .offset(x: shouldShowTooltipOnLeft ? -30 : 30)
-                    .scaleEffect(
-                        isHovered ? 1 : 0.95,
-                        anchor: shouldShowTooltipOnLeft ? .trailing : .leading
-                    )
-                    .offset(x: isHovered ? 0 : (shouldShowTooltipOnLeft ? 6 : -6))
-                    .opacity(isHovered ? 1 : 0)
+        .overlay {
+            if isShowingTooltip {
+                TooltipLayout(badge: badge.position, elements: elements, overlay: viewSize) {
+                    BadgeTooltipView(badge: badge)
+                }
             }
         }
     }
 }
 
 // MARK: - Badge Tooltip View
+
+/// Puts a badge's tooltip near it, where all of it shows (nothing does past the overlay's edges)
+/// and it covers as little as possible of what the note is about. Goes centered over the badge.
+struct TooltipLayout: Layout {
+    static let widths: ClosedRange<CGFloat> = 160...280
+
+    let badge: CGPoint
+    /// What its note is about
+    let elements: [CGRect]
+    let overlay: CGSize
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) -> CGSize {
+        // Glass isn't drawn in a container without a size of its own
+        subviews.first.map { frame(for: $0).size } ?? .zero
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) {
+        guard let tooltip = subviews.first else { return }
+        let frame = frame(for: tooltip)
+        tooltip.place(
+            at: CGPoint(x: bounds.midX + frame.minX - badge.x, y: bounds.midY + frame.minY - badge.y),
+            proposal: ProposedViewSize(frame.size)
+        )
+    }
+
+    private func frame(for tooltip: LayoutSubview) -> CGRect {
+        frame(idealWidth: tooltip.sizeThatFits(.unspecified).width) { width in
+            tooltip.sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+        }
+    }
+
+    /// Where the tooltip goes, in overlay-local coordinates
+    /// - Parameters:
+    ///   - idealWidth: What it would take on one line
+    ///   - height: How tall it is at a given width
+    func frame(idealWidth: CGFloat, height: (CGFloat) -> CGFloat) -> CGRect {
+        let room = CGRect(origin: .zero, size: overlay).insetBy(dx: 8, dy: 8)
+        let mark = CGRect(origin: badge, size: .zero).insetBy(dx: -12, dy: -12)
+        let ideal = min(max(idealWidth, Self.widths.lowerBound), Self.widths.upperBound)
+
+        func option(width: CGFloat, _ origin: (CGSize) -> CGPoint) -> CGRect {
+            let size = CGSize(width: width, height: height(width))
+            let origin = origin(size)
+            return CGRect(
+                x: max(room.minX, min(origin.x, room.maxX - size.width)),
+                y: max(room.minY, min(origin.y, room.maxY - size.height)),
+                width: size.width, height: size.height
+            )
+        }
+
+        // Beside the badge: on the right when it fits there, otherwise first where there's more room
+        let gap: CGFloat = 6
+        let left = mark.minX - gap - room.minX
+        let right = room.maxX - mark.maxX - gap
+        var options: [CGRect] = []
+        for isRight in right >= min(ideal, left) ? [true, false] : [false, true] {
+            let width = min(ideal, isRight ? right : left)
+            guard width >= Self.widths.lowerBound else { continue }
+            options.append(option(width: width) {
+                CGPoint(x: isRight ? mark.maxX + gap : mark.minX - gap - $0.width, y: badge.y - $0.height / 2)
+            })
+        }
+        // Under or over the element it's on, which is the one whose top-right corner is nearest
+        func distance(_ element: CGRect) -> CGFloat { hypot(element.maxX - badge.x, element.minY - badge.y) }
+        let element = elements.min { distance($0) < distance($1) } ?? mark
+        let width = min(ideal, room.width)
+        options.append(option(width: width) { CGPoint(x: badge.x - $0.width / 2, y: element.maxY + gap) })
+        options.append(option(width: width) { CGPoint(x: badge.x - $0.width / 2, y: element.minY - gap - $0.height) })
+
+        func covered(by frame: CGRect) -> CGFloat {
+            elements.reduce(0) { area, element in
+                let part = frame.intersection(element)
+                return part.isNull ? area : area + part.width * part.height
+            }
+        }
+        // Never over the badge itself. Then the first of those that cover the least of the elements.
+        let clear = options.filter { !$0.intersects(mark) }
+        return (clear.isEmpty ? options : clear).min { covered(by: $0) < covered(by: $1) }!
+    }
+}
 
 private struct BadgeTooltipView: View {
     let badge: AnnotationBadge
@@ -1476,10 +1996,11 @@ private struct BadgeTooltipView: View {
                 Text(badge.text)
                     .foregroundStyle(.primary)
                     .italic()
+                    .lineLimit(4)
             }
 
-            if badge.isElementMissing {
-                Label("Can't find this element on screen right now", systemImage: "eye.slash")
+            if let missingNotice = badge.missingNotice {
+                Label(missingNotice, systemImage: "eye.slash")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .padding(.top, 2)
@@ -1493,7 +2014,7 @@ private struct BadgeTooltipView: View {
         }
         .font(.system(size: 13))
         .padding(12)
-        .frame(minWidth: 160, maxWidth: 280, alignment: .leading)
+        .frame(maxWidth: TooltipLayout.widths.upperBound, alignment: .leading)
         .loupeGlassBackground(cornerRadius: 12)
         .allowsHitTesting(false) // Don't block clicks on the badge
     }
@@ -1503,27 +2024,23 @@ private struct BadgeTooltipView: View {
 
 struct MouseTrackingView: NSViewRepresentable {
     let onMouseMoved: (NSPoint) -> Void
-    let onMouseClicked: () -> Void
     let onEscape: () -> Void
 
     func makeNSView(context: Context) -> MouseTrackingNSView {
         let view = MouseTrackingNSView()
         view.onMouseMoved = onMouseMoved
-        view.onMouseClicked = onMouseClicked
         view.onEscape = onEscape
         return view
     }
 
     func updateNSView(_ nsView: MouseTrackingNSView, context: Context) {
         nsView.onMouseMoved = onMouseMoved
-        nsView.onMouseClicked = onMouseClicked
         nsView.onEscape = onEscape
     }
 }
 
 class MouseTrackingNSView: NSView {
     var onMouseMoved: ((NSPoint) -> Void)?
-    var onMouseClicked: (() -> Void)?
     var onEscape: (() -> Void)?
 
     private var trackingArea: NSTrackingArea?
@@ -1565,10 +2082,6 @@ class MouseTrackingNSView: NSView {
         onMouseMoved?(screenLocation)
     }
 
-    override func mouseDown(with event: NSEvent) {
-        onMouseClicked?()
-    }
-
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 { // Escape key
             onEscape?()
@@ -1597,33 +2110,69 @@ struct WindowOwner: Equatable {
     let name: String
 }
 
+// MARK: - Lit Element
+
+/// One of several elements in a box, in overlay-local coordinates
+struct LitElement: Equatable {
+    enum Emphasis {
+        case normal
+        /// The pointer is over its name in the note window
+        case pointedAt
+        /// The pointer is over another one's name
+        case faded
+    }
+
+    let frame: CGRect
+    let isStacked: Bool
+    let emphasis: Emphasis
+}
+
 // MARK: - Annotation Badge
 
-/// Represents an annotation badge position in overlay-local coordinates for rendering
-struct AnnotationBadge: Equatable {
+/// A note's number, in overlay-local coordinates
+struct AnnotationBadge: Equatable, Identifiable {
+    /// Something the note is about
+    struct Element: Equatable {
+        /// A note's first element goes by the note's id
+        let id: UUID
+        /// Where it is now, adjusted for window movement (AX coordinates)
+        let frameAX: CGRect
+        /// Loupe can't find it anymore, so this is where it was last seen
+        let isMissing: Bool
+        let isStacked: Bool
+    }
+
+    /// The note's id
     let id: UUID
     let number: Int
-    let position: CGPoint
+    var position: CGPoint
     let text: String
     let elementName: String
     let status: NoteStatus
     /// What the note needs, worded like the note window's label ("Question for you", "Done")
     let statusLabel: String
-    /// The element's frame in AX coordinates: where it is now, adjusted for window movement
-    let elementFrameAX: CGRect
-    /// Loupe can't find the element anymore, so the badge marks where it was last seen
-    var isElementMissing = false
+    let elements: [Element]
+    /// What to say about elements Loupe can't find, if there are any
+    let missingNotice: String?
     /// How to open the note: a click, or in a menu (where a click chooses the item) the spacebar
     let openHint: String
 
+    static let size: CGFloat = 20
+
+    /// Loupe can't find any of what the note is about, so the badge marks where it was last seen
+    var isMissing: Bool { elements.allSatisfy(\.isMissing) }
+
+    /// Around everything the note is about, as far as Loupe can find it (AX coordinates)
+    var areaAX: CGRect { Self.located(elements).map(\.frameAX).reduce(.null) { $0.union($1) } }
+
+    /// The elements Loupe can find, or all of them, where they were last seen, when it can't find any
+    static func located(_ elements: [Element]) -> [Element] {
+        let found = elements.filter { !$0.isMissing }
+        return found.isEmpty ? elements : found
+    }
+
     /// The hit test rect for this badge (used for hover detection)
     var hitTestRect: CGRect {
-        let size: CGFloat = 20
-        return CGRect(
-            x: position.x - size / 2,
-            y: position.y - size / 2,
-            width: size,
-            height: size
-        )
+        CGRect(x: position.x - Self.size / 2, y: position.y - Self.size / 2, width: Self.size, height: Self.size)
     }
 }

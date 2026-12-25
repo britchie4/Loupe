@@ -96,9 +96,12 @@ public struct SearchPatternGenerator {
     ///   - description: The element's accessibility description, used when it has no title
     ///     (SwiftUI controls report their text there)
     ///   - value: The element's value. Used only for text labels, whose words live there
+    ///   - textInside: The words inside a list row or cell, used when it has no name of its own
     ///   - role: The element's AX role
     /// - Returns: Array of regex patterns
-    public static func patterns(identifier: String?, title: String?, description: String? = nil, value: String? = nil, role: String) -> [String] {
+    public static func patterns(
+        identifier: String?, title: String?, description: String? = nil, value: String? = nil, textInside: [String]? = nil, role: String
+    ) -> [String] {
         var patterns: [String] = []
 
         // Priority 1: Identifier-based patterns
@@ -131,6 +134,12 @@ public struct SearchPatternGenerator {
             let escapedText = sourceLiteralPattern(text)
             patterns.append("Text\\(\"\(escapedText)\"\\)")
             patterns.append("\"\(escapedText)\"")
+        } else {
+            // A list row is found by what it shows. Its first words are usually its heading.
+            for text in (textInside ?? []).prefix(2) {
+                guard let words = searchableText(text) else { continue }
+                patterns.append("\"\(sourceLiteralPattern(words))\"")
+            }
         }
 
         return patterns
@@ -157,8 +166,11 @@ public struct SearchPatternGenerator {
     /// The words of a text label, when they are short enough to search code for.
     /// Longer or multi-line text is usually content, not a string in the source.
     private static func labelText(value: String?, role: String) -> String? {
-        guard role == "AXStaticText",
-              let text = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+        role == "AXStaticText" ? searchableText(value) : nil
+    }
+
+    private static func searchableText(_ text: String?) -> String? {
+        guard let text = text?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty, text.count <= 80, !text.contains(where: \.isNewline) else { return nil }
         return text
     }
@@ -193,6 +205,9 @@ public struct AXElementInfo: Identifiable, Equatable, @unchecked Sendable {
 
     /// AXDescription attribute
     public let axDescription: String?
+
+    /// The words inside a list row or cell that has no name of its own, in reading order
+    public let textInside: [String]
 
     /// AXHelp attribute
     public let help: String?
@@ -235,6 +250,7 @@ public struct AXElementInfo: Identifiable, Equatable, @unchecked Sendable {
         element: AXUIElement,
         siblings: [SiblingInfo] = [],
         axDescription: String? = nil,
+        textInside: [String] = [],
         help: String? = nil,
         roleDescription: String? = nil,
         enabled: Bool? = nil,
@@ -254,6 +270,7 @@ public struct AXElementInfo: Identifiable, Equatable, @unchecked Sendable {
         self.element = element
         self.siblings = siblings
         self.axDescription = axDescription
+        self.textInside = textInside
         self.help = help
         self.roleDescription = roleDescription
         self.enabled = enabled
@@ -283,7 +300,7 @@ public struct AXElementInfo: Identifiable, Equatable, @unchecked Sendable {
     public func displayLabel(style: NamingStyle) -> String {
         switch style {
         case .humanized:
-            return ElementKind.label(role: role, title: title, description: axDescription, value: value, identifier: identifier)
+            return ElementKind.label(role: role, title: title, description: axDescription, value: value, textInside: textInside, identifier: identifier)
         case .technical:
             return ElementKind.technicalLabel(role: role, identifier: identifier, title: title, description: axDescription)
         }
@@ -302,7 +319,9 @@ public struct AXElementInfo: Identifiable, Equatable, @unchecked Sendable {
 
     /// Search patterns that AI agents can use to find this element in code
     public var searchPatterns: [String] {
-        SearchPatternGenerator.patterns(identifier: identifier, title: title, description: axDescription, value: value, role: role)
+        SearchPatternGenerator.patterns(
+            identifier: identifier, title: title, description: axDescription, value: value, textInside: textInside, role: role
+        )
     }
 
     public static func == (lhs: AXElementInfo, rhs: AXElementInfo) -> Bool {
