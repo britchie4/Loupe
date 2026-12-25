@@ -6,6 +6,37 @@
         <description>Updates for Loupe</description>
         <language>en</language>
         <item>
+            <title>Loupe 2.3.1</title>
+            <pubDate>Fri, 25 Dec 2026 20:05:38 +0000</pubDate>
+            <sparkle:version>12</sparkle:version>
+            <sparkle:shortVersionString>2.3.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <p>Loupe 2.3.1 keeps your typing in the note you're writing, and keeps working when the app you're inspecting is busy or frozen.</p>
+                <h3>New</h3>
+                <ul>
+                    <li><b>Undo for Clear.</b> After you clear an app's notes, the Clear button turns into Undo. Click it to bring them back, replies included. It's there until you add a new note for that app or quit Loupe.</li>
+                </ul>
+                <h3>Changed</h3>
+                <ul>
+                    <li>Loupe uses less processing power while it's idle.</li>
+                </ul>
+                <h3>Fixed</h3>
+                <ul>
+                    <li><b>Typing stays in your note when you click the app.</b> Before, what you typed next went to the app instead. You can still copy text from the app and paste it into your note.</li>
+                    <li><b>Loupe keeps working when the app you're inspecting is busy, frozen or paused in a debugger.</b> Before, Loupe froze too.</li>
+                    <li><b>Agent searches no longer freeze Loupe.</b> Loupe also tells your agent when a search didn't cover the whole app.</li>
+                    <li>Notes copied in the Forensic output format now include every accessibility attribute. Most were being left out.</li>
+                    <li>Question marks in links, code and quotes no longer alert you as if your agent had asked a question.</li>
+                    <li>New notes no longer show square corners behind the rounded ones on light backgrounds.</li>
+                </ul>
+            ]]></description>
+            <enclosure url="https://github.com/britchie4/Loupe/releases/download/v2.3.1/Loupe-v2.3.1.dmg"
+                       type="application/octet-stream"
+                       sparkle:edSignature="iLK/EyDbpwHSDBKEflfH+imcAc8rnt8p8XQw8xdpdv6a4G3xww2G2SyovPU2moiiUiNXjrteFT8B37Cv9pcuAQ=="
+                       length="4704139" />
+        </item>
+        <item>
             <title>Loupe 2.3.0</title>
             <pubDate>Sun, 06 Dec 2026 17:42:04 +0000</pubDate>
             <sparkle:version>11</sparkle:version>
