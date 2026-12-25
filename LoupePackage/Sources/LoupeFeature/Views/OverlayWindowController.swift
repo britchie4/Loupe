@@ -104,7 +104,7 @@ public final class OverlayWindowController: NSWindowController {
     private var workspaceObservers: [NSObjectProtocol] = []
 
     /// Controller for showing annotation popovers
-    private let popoverController = AnnotationPopoverController()
+    private let popoverController: AnnotationPopoverController
 
     /// Controller for floating element label
     private let elementLabelController = ElementLabelWindowController()
@@ -212,6 +212,7 @@ public final class OverlayWindowController: NSWindowController {
     ) {
         self.inspector = inspector
         self.targetApp = targetApp
+        self.popoverController = AnnotationPopoverController(inspectedApp: targetApp.id)
         self.annotationStore = annotationStore
         self.settings = settings
         self.noteLocator = noteLocator

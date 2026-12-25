@@ -1,0 +1,333 @@
+import Testing
+import AppKit
+@testable import LoupeFeature
+
+/// Who has the keyboard after a click outside a note with unsaved text
+@MainActor
+struct NoteKeyboardTests {
+    private let mac = FakeMac()
+    private let keyboard: NoteKeyboard
+
+    init() {
+        keyboard = NoteKeyboard(inspectedApp: FakeMac.inspectedApp, surroundings: mac)
+    }
+
+    /// A mouse event as it arrives when it was meant for another app
+    private func mouse(_ type: NSEvent.EventType, at point: NSPoint = .zero, clicks: Int = 1, holding keys: NSEvent.ModifierFlags = []) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: point, modifierFlags: keys, timestamp: 0, windowNumber: 0,
+                           context: nil, eventNumber: 0, clickCount: clicks, pressure: 1)!
+    }
+
+    /// Click in the inspected app, which takes the keyboard, and see it through to the end
+    private func click(to end: NSPoint = .zero, clicks: Int = 1, holding keys: NSEvent.ModifierFlags = []) async {
+        keyboard.mouseWentDown(mouse(.leftMouseDown, clicks: clicks, holding: keys))
+        mac.noteHasKeyboard = false
+        keyboard.mouseWentUp(mouse(.leftMouseUp, at: end, clicks: clicks, holding: keys))
+        await keyboard.task?.value
+    }
+
+    // MARK: Plain clicks
+
+    @Test func typingComesBackToTheNoteRightAfterAClick() async {
+        await click()
+        #expect(mac.noteHasKeyboard)
+        #expect(mac.takenAt == [50])
+    }
+
+    @Test func aShakyClickIsStillAClick() async {
+        mac.selectedText = true
+        await click(to: NSPoint(x: 2, y: 3))
+        #expect(mac.takenAt == [50])
+    }
+
+    @Test func theNoteWaitsForTheButtonToComeUp() async {
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        mac.noteHasKeyboard = false
+        #expect(keyboard.task == nil)
+        keyboard.mouseWentUp(mouse(.leftMouseUp))
+        await keyboard.task?.value
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func anAppThatTakesTheKeyboardLateLosesItAgain() async {
+        mac.at(200) { $0.noteHasKeyboard = false }
+        await click()
+        #expect(mac.takenAt == [50, 250])
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func theNoteStopsAskingAfterAMoment() async {
+        mac.keepsTakingKeyboard = true
+        await click()
+        #expect(mac.broughtToFrontAt.isEmpty)
+        #expect(mac.time == 500)
+        #expect(mac.takenAt.count == 5)
+    }
+
+    @Test func clicksOutsideTheInspectedAppAreLeftAlone() async {
+        mac.clicked?.app = 999
+        await click()
+        #expect(mac.takenAt.isEmpty)
+        mac.clicked = nil
+        await click()
+        #expect(mac.takenAt.isEmpty)
+    }
+
+    // MARK: Selecting text to copy
+
+    @Test func draggingAcrossTextLeavesTheKeyboardWithTheAppUntilACopy() async {
+        mac.selectedText = true
+        mac.at(3_000) {
+            #expect(!$0.noteHasKeyboard)
+            $0.copyCount += 1
+        }
+        await click(to: NSPoint(x: 80, y: 0))
+        #expect(mac.broughtToFrontAt.isEmpty)
+        #expect(mac.takenAt == [mac.copiedAt])
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func theAppGetsTheKeyboardIfTheDragDidNotGiveItThat() async {
+        mac.selectedText = true
+        mac.at(1_000) {
+            #expect(!$0.noteHasKeyboard)
+            $0.copyCount += 1
+        }
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        keyboard.mouseWentUp(mouse(.leftMouseUp, at: NSPoint(x: 80, y: 0)))
+        await keyboard.task?.value
+        #expect(mac.broughtToFrontAt == [150])
+        #expect(mac.takenAt == [mac.copiedAt])
+    }
+
+    @Test(arguments: [2, 3]) func doubleAndTripleClicksOnTextWaitForACopyToo(clicks: Int) async {
+        mac.selectedText = true
+        mac.at(1_000) { $0.copyCount += 1 }
+        await click(clicks: clicks)
+        #expect(mac.takenAt == [mac.copiedAt])
+    }
+
+    @Test func shiftClickExtendsASelection() async {
+        mac.selectedText = true
+        mac.at(1_000) { $0.copyCount += 1 }
+        await click(holding: .shift)
+        #expect(mac.takenAt == [mac.copiedAt])
+    }
+
+    @Test func aCopyBeforeTheAppAnswersStillCounts() async {
+        mac.selectedText = true
+        mac.at(50) { $0.copyCount += 1 }
+        await click(clicks: 2)
+        #expect(mac.noteHasKeyboard)
+        #expect(mac.time < 1_000)
+    }
+
+    @Test func aDragThatSelectsNothingGivesTheKeyboardBack() async {
+        await click(to: NSPoint(x: 80, y: 0))
+        #expect(mac.noteHasKeyboard)
+        #expect(mac.time < 1_000)
+    }
+
+    @Test func movingTheAppsWindowIsNotASelection() async {
+        mac.selectedText = true
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        mac.noteHasKeyboard = false
+        mac.clicked?.frame.origin.x += 80
+        keyboard.mouseWentUp(mouse(.leftMouseUp, at: NSPoint(x: 80, y: 0)))
+        await keyboard.task?.value
+        #expect(mac.takenAt == [50])
+    }
+
+    @Test func clickingBackIntoTheNoteEndsTheWait() async {
+        mac.selectedText = true
+        mac.at(500) { $0.noteHasKeyboard = true }
+        mac.at(1_000) { $0.noteHasKeyboard = false }
+        await click(clicks: 2)
+        #expect(mac.time < 1_000)
+        #expect(mac.takenAt.isEmpty)
+    }
+
+    @Test func droppingSomethingIsNotASelection() async {
+        // Text moved by dragging it stays selected, so typing would replace it
+        mac.selectedText = true
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        mac.noteHasKeyboard = false
+        mac.dragCount += 1
+        keyboard.mouseWentUp(mouse(.leftMouseUp, at: NSPoint(x: 80, y: 0)))
+        await keyboard.task?.value
+        #expect(mac.takenAt == [50])
+    }
+
+    @Test func aNoteClosedWhileTheAppAnswersStaysClosed() async {
+        mac.selectedText = true
+        mac.whenAsked = { [mac, keyboard] in
+            mac.copyCount += 1
+            keyboard.stop()
+        }
+        await click(clicks: 2)
+        #expect(mac.takenAt.isEmpty)
+    }
+
+    // MARK: Menus
+
+    @Test func anOpenMenuIsLeftOpen() async {
+        mac.isMenuOpen = true
+        mac.at(2_000) { $0.isMenuOpen = false }
+        await click()
+        #expect(mac.takenAt == [2_050])
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func aMenuThatIsSlowToOpenIsLeftOpenToo() async {
+        mac.isBusyUntil = 400
+        mac.at(430) { $0.isMenuOpen = true }
+        mac.at(2_000) { $0.isMenuOpen = false }
+        await click()
+        #expect(mac.takenAt.count == 1)
+        #expect(mac.takenAt[0] > 2_000)
+    }
+
+    @Test func aMenuThatOpensALittleLateIsLeftOpenToo() async {
+        // It takes the keyboard just before it shows
+        mac.at(200) { $0.noteHasKeyboard = false }
+        mac.at(250) { $0.isMenuOpen = true }
+        mac.at(2_000) { $0.isMenuOpen = false }
+        await click()
+        #expect(mac.takenAt == [50, 2_050])
+    }
+
+    @Test(arguments: [NSEvent.EventType.rightMouseUp, .leftMouseUp]) func aRightClickGivesItsMenuTimeToOpen(up: NSEvent.EventType) async {
+        mac.at(250) { $0.isMenuOpen = true }
+        mac.at(2_000) { $0.isMenuOpen = false }
+        keyboard.mouseWentDown(mouse(.rightMouseDown))
+        mac.noteHasKeyboard = false
+        keyboard.mouseWentUp(mouse(up, holding: up == .leftMouseUp ? .control : []))
+        await keyboard.task?.value
+        #expect(mac.takenAt == [2_050])
+    }
+
+    @Test func copyingFromARightClickMenuBringsTypingBack() async {
+        mac.selectedText = true
+        mac.at(1_000) { _ in keyboard.mouseWentDown(mouse(.rightMouseDown)) }
+        await click(clicks: 2)
+        mac.isMenuOpen = true
+        mac.at(2_000) {
+            $0.copyCount += 1
+            $0.isMenuOpen = false
+        }
+        keyboard.mouseWentUp(mouse(.rightMouseUp))
+        await keyboard.task?.value
+        #expect(mac.takenAt == [2_050])
+    }
+
+    @Test func draggingToAMenuItemIsNotASelection() async {
+        mac.selectedText = true
+        mac.isMenuOpen = true
+        mac.at(100) { $0.isMenuOpen = false }
+        await click(to: NSPoint(x: 0, y: 60))
+        #expect(mac.takenAt == [150])
+    }
+
+    // MARK: Starting over
+
+    @Test func aNewClickReplacesTheWaitForACopy() async {
+        mac.selectedText = true
+        mac.at(1_000) { _ in keyboard.mouseWentDown(mouse(.leftMouseDown)) }
+        await click(clicks: 2)
+        #expect(mac.takenAt.isEmpty)
+        keyboard.mouseWentUp(mouse(.leftMouseUp))
+        await keyboard.task?.value
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func aClickOnTheMenuBarKeepsWaitingForTheCopy() async {
+        mac.selectedText = true
+        mac.at(1_000) {
+            let app = $0.clicked
+            $0.clicked?.app = 999
+            keyboard.mouseWentDown(mouse(.leftMouseDown))
+            keyboard.mouseWentUp(mouse(.leftMouseUp))
+            $0.clicked = app
+        }
+        mac.at(2_000) { $0.copyCount += 1 }
+        await click(clicks: 2)
+        #expect(mac.takenAt == [mac.copiedAt])
+    }
+
+    @Test func aClosedNoteNeverTakesTheKeyboard() async {
+        mac.selectedText = true
+        mac.at(1_000) { _ in keyboard.stop() }
+        mac.at(2_000) { $0.copyCount += 1 }
+        await click(clicks: 2)
+        #expect(mac.takenAt.isEmpty)
+    }
+}
+
+/// A Mac that runs on its own clock, so a test can say what happens when without waiting for it
+@MainActor
+private final class FakeMac: NoteSurroundings {
+    static let inspectedApp: pid_t = 100
+
+    var noteHasKeyboard = true
+    var clicked: ClickedWindow? = ClickedWindow(number: 1, app: inspectedApp, frame: CGRect(x: 0, y: 0, width: 400, height: 300))
+    var isMenuOpen = false
+    var selectedText = false
+    var copyCount = 0 {
+        didSet { copiedAt = time }
+    }
+    var dragCount = 0
+    /// What happens while the app is asked about its selection
+    var whenAsked: () -> Void = {}
+    /// The app wants the keyboard back every time the note takes it
+    var keepsTakingKeyboard = false
+
+    /// Milliseconds since the start
+    private(set) var time = 0
+    private(set) var copiedAt = -1
+    /// When the note took the keyboard
+    private(set) var takenAt: [Int] = []
+    private(set) var broughtToFrontAt: [Int] = []
+    /// When the app can answer again
+    var isBusyUntil = 0
+    private var events: [(time: Int, event: (FakeMac) -> Void)] = []
+
+    /// Have something happen after so many milliseconds
+    func at(_ time: Int, _ event: @escaping (FakeMac) -> Void) {
+        events.append((time, event))
+    }
+
+    func giveNoteKeyboard() {
+        takenAt.append(time)
+        noteHasKeyboard = !keepsTakingKeyboard
+    }
+
+    func window(at point: NSPoint) -> ClickedWindow? { clicked }
+    func frame(of window: ClickedWindow) -> CGRect? { clicked?.frame }
+    func isMenuOpen(in app: pid_t) -> Bool { isMenuOpen }
+    func isTextSelected(in app: pid_t, clickedAt point: NSPoint) async -> Bool {
+        whenAsked()
+        return selectedText
+    }
+
+    func waitForAnswer(from app: pid_t) async { pass(until: isBusyUntil) }
+    func bringToFront(_ app: pid_t) async {
+        broughtToFrontAt.append(time)
+        at(time + 30) { $0.noteHasKeyboard = false }
+    }
+
+    func pause(for duration: Duration) async throws {
+        try Task.checkCancellation()
+        let (seconds, attoseconds) = duration.components
+        pass(until: time + Int(seconds) * 1_000 + Int(attoseconds / 1_000_000_000_000_000))
+        // Nothing should still be waiting after a minute
+        if time > 60_000 { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+
+    private func pass(until time: Int) {
+        self.time = max(self.time, time)
+        let due = events.filter { $0.time <= self.time }
+        events.removeAll { $0.time <= self.time }
+        due.forEach { $0.event(self) }
+    }
+}
