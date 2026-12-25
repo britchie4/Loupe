@@ -1,0 +1,237 @@
+import AppKit
+@preconcurrency import ApplicationServices
+
+/// Keeps typing in the open note while the person clicks around in the app they're reviewing.
+///
+/// An app takes the keyboard as it handles a click. The click is the app's to handle, so the
+/// note takes the keyboard back only once the mouse button is up, and leaves the app in front.
+/// A click that selected text is the exception: the app keeps the keyboard so ⌘C copies from
+/// it, and the note takes over when something has been copied, ready for ⌘V.
+///
+/// Only a click in the inspected app counts. The menu bar, Spotlight or another app's panel
+/// may need the keyboard for itself, and taking it back would close them.
+@MainActor
+final class NoteKeyboard {
+    /// The mouse events to pass on while a note is open
+    static let mouseEvents: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .leftMouseUp, .rightMouseUp]
+
+    /// Moving further than this with the button down is a drag, not a shaky click
+    static let dragDistance: CGFloat = 4
+
+    private let inspectedApp: pid_t
+    private let surroundings: any NoteSurroundings
+    /// The click in progress: where the button went down, in which window, and the drag count then
+    private var press: (point: NSPoint, window: ClickedWindow, drags: Int)?
+    /// Getting the keyboard back after the last click
+    private(set) var task: Task<Void, Never>?
+
+    init(inspectedApp: pid_t, surroundings: any NoteSurroundings) {
+        self.inspectedApp = inspectedApp
+        self.surroundings = surroundings
+    }
+
+    /// The mouse button went down outside the note. An event meant for another app has no window
+    /// here, so its location is where it was on the screen.
+    func mouseWentDown(_ event: NSEvent) {
+        press = nil
+        let point = event.locationInWindow
+        guard let window = surroundings.window(at: point), window.app == inspectedApp else { return }
+        // Leave the app alone while the button is down
+        task?.cancel()
+        press = (point, window, surroundings.dragCount)
+    }
+
+    /// The mouse button came up again, wherever the pointer is by now
+    func mouseWentUp(_ event: NSEvent) {
+        guard let press else { return }
+        self.press = nil
+        let point = event.locationInWindow
+        let isDrag = hypot(point.x - press.point.x, point.y - press.point.y) > Self.dragDistance
+        let maySelectText = (isDrag || event.clickCount > 1 || event.modifierFlags.contains(.shift))
+            && !surroundings.isMenuOpen(in: inspectedApp)
+            // Dragged by its title bar, or resized
+            && surroundings.frame(of: press.window) == press.window.frame
+            // Picked something up and dropped it
+            && surroundings.dragCount == press.drags
+        let opensMenu = event.type == .rightMouseUp || event.modifierFlags.contains(.control)
+        let copies = surroundings.copyCount
+        task = Task { [weak self] in
+            try? await self?.takeBack(selectingFrom: maySelectText ? press.point : nil, opensMenu: opensMenu, copies: copies)
+        }
+    }
+
+    /// The note is closing
+    func stop() {
+        press = nil
+        task?.cancel()
+    }
+
+    /// - Parameters:
+    ///   - start: Where the click started, if it may have selected text
+    ///   - copies: The copy count when the button came up
+    private func takeBack(selectingFrom start: NSPoint?, opensMenu: Bool, copies: Int) async throws {
+        /// The app has answered since it took the keyboard, so it isn't busy opening a menu
+        var isAppIdle = false
+
+        if let start {
+            // Let the app finish with the click before asking what's selected
+            try await surroundings.pause(for: .milliseconds(150))
+            if await surroundings.isTextSelected(in: inspectedApp, clickedAt: start) {
+                try Task.checkCancellation()
+                if surroundings.noteHasKeyboard {
+                    // macOS doesn't always bring an app to the front for a drag
+                    await surroundings.bringToFront(inspectedApp)
+                    for _ in 0..<10 where surroundings.noteHasKeyboard { try await surroundings.pause(for: .milliseconds(50)) }
+                }
+                while surroundings.copyCount == copies {
+                    // Clicked back into the note
+                    guard !surroundings.noteHasKeyboard else { return }
+                    try await surroundings.pause(for: .milliseconds(50))
+                }
+                // ⌘V can follow right away
+                isAppIdle = true
+            }
+        } else if opensMenu {
+            // Some apps open the menu a moment after the click
+            try await surroundings.pause(for: .milliseconds(300))
+        }
+
+        // An app can take the keyboard a little after the click, so keep an eye on it for half a
+        // second. After that it's left alone.
+        var looks = 0
+        while looks < 10 {
+            looks += 1
+            if surroundings.isMenuOpen(in: inspectedApp) {
+                // Taking the keyboard would close the menu, so wait until it's done
+                looks = 0
+                isAppIdle = false
+            } else if surroundings.noteHasKeyboard {
+                isAppIdle = false
+            } else if isAppIdle {
+                surroundings.giveNoteKeyboard()
+                isAppIdle = false
+            } else {
+                // An app that's opening a menu can't answer until the menu is about to show
+                await surroundings.waitForAnswer(from: inspectedApp)
+                isAppIdle = true
+            }
+            try await surroundings.pause(for: .milliseconds(50))
+        }
+    }
+}
+
+// MARK: - Surroundings
+
+/// The window a click went to
+struct ClickedWindow: Equatable, Sendable {
+    var number: Int
+    /// The process ID of the app it belongs to
+    var app: pid_t
+    /// Where it was at the time
+    var frame: CGRect
+}
+
+/// What the note needs to know about the rest of the Mac. Tests stand in for it.
+@MainActor
+protocol NoteSurroundings {
+    /// Whether typing lands in the note
+    var noteHasKeyboard: Bool { get }
+    func giveNoteKeyboard()
+    /// The window a click at this point goes to, in AppKit screen coordinates
+    func window(at point: NSPoint) -> ClickedWindow?
+    /// Where the window is now, or nil once it's closed
+    func frame(of window: ClickedWindow) -> CGRect?
+    /// Whether the app has a menu on screen
+    func isMenuOpen(in app: pid_t) -> Bool
+    /// Wait until the app isn't too busy to answer, or a second or so passes
+    func waitForAnswer(from app: pid_t) async
+    func bringToFront(_ app: pid_t) async
+    /// Whether a drag or double-click that started at this point left text selected in the app
+    func isTextSelected(in app: pid_t, clickedAt point: NSPoint) async -> Bool
+    /// Goes up each time something is copied, in any app
+    var copyCount: Int { get }
+    /// Goes up each time something is picked up to drag and drop it, in any app
+    var dragCount: Int { get }
+    /// Wait, or throw if the wait is no longer needed
+    func pause(for duration: Duration) async throws
+}
+
+/// The real thing
+struct ScreenSurroundings: NoteSurroundings {
+    weak var note: NSPanel?
+
+    var noteHasKeyboard: Bool { note?.isKeyWindow ?? false }
+
+    /// The note is a non-activating panel, so it can have the keyboard while the app stays in
+    /// front. Activating Loupe as well would close the app's open menus.
+    func giveNoteKeyboard() { note?.makeKeyAndOrderFront(nil) }
+
+    func window(at point: NSPoint) -> ClickedWindow? {
+        let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        guard number > 0, let info = Self.info(ofWindow: number),
+              let app = info[kCGWindowOwnerPID as String] as? pid_t,
+              let frame = Self.frame(in: info) else { return nil }
+        return ClickedWindow(number: number, app: app, frame: frame)
+    }
+
+    func frame(of window: ClickedWindow) -> CGRect? {
+        Self.info(ofWindow: window.number).flatMap(Self.frame(in:))
+    }
+
+    func isMenuOpen(in app: pid_t) -> Bool {
+        MenuSurfaceFinder.onScreenWindows(of: app).contains { $0.layer == NSWindow.Level.popUpMenu.rawValue }
+    }
+
+    func waitForAnswer(from app: pid_t) async {
+        await AXWork.run {
+            _ = AXReader(timeLimit: .seconds(1)).element(AXUIElementCreateApplication(app), kAXFocusedUIElementAttribute)
+        }
+    }
+
+    func bringToFront(_ app: pid_t) async {
+        await AXWork.run {
+            _ = AXUIElementSetAttributeValue(AXUIElementCreateApplication(app), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
+        }
+    }
+
+    func isTextSelected(in app: pid_t, clickedAt point: NSPoint) async -> Bool {
+        // The Accessibility API measures from the top left
+        let point = CGPoint(x: point.x, y: NSScreen.primaryScreenHeight - point.y)
+        let controls = [kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole, kAXSliderRole]
+        return await AXWork.run {
+            let reader = AXReader(timeLimit: .seconds(1))
+            let app = AXUIElementCreateApplication(app)
+            guard let focused = reader.element(app, kAXFocusedUIElementAttribute), Self.hasSelection(focused, reader) else { return false }
+            // Text selected earlier stays selected while the person uses something else, so the
+            // click has to have been in that text. A web page counts as one text, controls and all.
+            var clicked = reader.element(at: point, in: app)
+            while let element = clicked, let role = reader.string(element, kAXRoleAttribute), !controls.contains(role) {
+                if element == focused { return true }
+                clicked = reader.element(element, kAXParentAttribute)
+            }
+            return false
+        }
+    }
+
+    private nonisolated static func hasSelection(_ element: AXUIElement, _ reader: AXReader) -> Bool {
+        if let text = reader.string(element, kAXSelectedTextAttribute) { return !text.isEmpty }
+        // A web page gives the two ends of the selection instead
+        guard let range = reader.value(element, kAXSelectedTextMarkerRangeAttribute),
+              CFGetTypeID(range) == AXTextMarkerRangeGetTypeID() else { return false }
+        let ends = range as! AXTextMarkerRange
+        return !CFEqual(AXTextMarkerRangeCopyStartMarker(ends), AXTextMarkerRangeCopyEndMarker(ends))
+    }
+
+    var copyCount: Int { NSPasteboard.general.changeCount }
+    var dragCount: Int { NSPasteboard(name: .drag).changeCount }
+
+    func pause(for duration: Duration) async throws { try await Task.sleep(for: duration) }
+
+    private static func info(ofWindow number: Int) -> [String: Any]? {
+        (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number)) as? [[String: Any]])?.first
+    }
+
+    private static func frame(in info: [String: Any]) -> CGRect? {
+        (info[kCGWindowBounds as String] as? NSDictionary).flatMap { CGRect(dictionaryRepresentation: $0) }
+    }
+}

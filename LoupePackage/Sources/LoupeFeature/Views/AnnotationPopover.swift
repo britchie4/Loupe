@@ -117,6 +117,9 @@ struct AnnotationPopover: View {
     /// Tallest the conversation gets before it scrolls
     private let maxThreadHeight: CGFloat = 340
 
+    /// How round the window's corners are on macOS 26+, for the glass and the window alike
+    static let cornerRadius: CGFloat = 16
+
     /// How long the window takes to open or close a section, like the details
     static let resizeAnimationDuration: Double = 0.22
 
@@ -510,7 +513,11 @@ extension View {
     @ViewBuilder
     func popoverBackground() -> some View {
         if #available(macOS 26.0, *) {
-            self.glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            let shape = RoundedRectangle(cornerRadius: AnnotationPopover.cornerRadius, style: .continuous)
+            // The glass casts a soft shadow of its own just past its edge. The window cut that
+            // off square, and macOS then traced the window's shadow around the square corners.
+            self.glassEffect(.regular, in: shape)
+                .clipShape(shape)
         } else {
             self
         }
@@ -562,8 +569,19 @@ final class AnnotationPopoverController {
     private var lastContentSize: CGSize?
     /// Keeps the open note window's SwiftUI content alive
     private var hostingController: NSViewController?
+    /// Keeps typing in the open note when the inspected app is clicked
+    private var keyboard: NoteKeyboard?
+    private var wiggleTask: Task<Void, Never>?
+    /// Where the window sits when it isn't shaking
+    private var restingX: CGFloat?
+    private let inspectedApp: pid_t
     /// The saved note the open window is showing; nil for a new note or when nothing is open
     private var shownNoteID: UUID?
+
+    /// - Parameter inspectedApp: The process ID of the app the notes are about
+    init(inspectedApp: pid_t) {
+        self.inspectedApp = inspectedApp
+    }
 
     /// The note window sits one level above the toolbar, so the toolbar can never cover
     /// the note's text or buttons
@@ -773,6 +791,11 @@ final class AnnotationPopoverController {
         if #available(macOS 26.0, *) {
             panel.contentView?.wantsLayer = true
             panel.contentView?.layer?.backgroundColor = NSColor.clear.cgColor
+            // Round the window as well as the glass: for a frame while the note grows, the
+            // content is taller than the window, whose edge would cut it off square
+            panel.contentView?.layer?.cornerRadius = AnnotationPopover.cornerRadius
+            panel.contentView?.layer?.cornerCurve = .continuous
+            panel.contentView?.layer?.masksToBounds = true
         } else if let contentView = panel.contentView {
             contentView.wantsLayer = true
             contentView.layer?.cornerRadius = 8
@@ -1012,8 +1035,15 @@ final class AnnotationPopoverController {
         // Use a GLOBAL monitor to detect clicks anywhere, including clicks that go to other apps.
         // This is necessary because the overlay window ignores mouse events when the popover is active,
         // allowing clicks to pass through to the target app. Global monitors observe but cannot consume events.
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+        let keyboard = NoteKeyboard(inspectedApp: inspectedApp, surroundings: ScreenSurroundings(note: panel))
+        self.keyboard = keyboard
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: NoteKeyboard.mouseEvents) { [weak self] event in
             guard let self = self, let panel = self.panel else { return }
+
+            if event.type == .leftMouseUp || event.type == .rightMouseUp {
+                keyboard.mouseWentUp(event)
+                return
+            }
 
             let clickLocation = NSEvent.mouseLocation
             let isInsidePanel = panel.frame.contains(clickLocation)
@@ -1027,11 +1057,9 @@ final class AnnotationPopoverController {
                     self.dismiss()
                     return
                 }
-                // Unsaved typing: wiggle instead of closing so nothing is lost
+                // Unsaved typing: wiggle instead of closing so nothing is lost, and keep typing here
                 self.wiggle()
-                // Re-activate Loupe and bring popover to front
-                NSApp.activate()
-                panel.makeKeyAndOrderFront(nil)
+                keyboard.mouseWentDown(event)
             }
         }
     }
@@ -1071,21 +1099,23 @@ final class AnnotationPopoverController {
     private func wiggle() {
         guard let panel = panel else { return }
 
-        // Use the panel's frame for the wiggle animation
-        let originalFrame = panel.frame
+        // A second click can land mid-shake, so shake around where the window rests
+        let restingX = restingX ?? panel.frame.origin.x
+        self.restingX = restingX
+        wiggleTask?.cancel()
 
         // Apply animation by adjusting the window frame directly with timed offsets
         let shakeOffsets: [CGFloat] = [-8, 8, -6, 6, -3, 3, 0]
         let interval: UInt64 = 57_000_000  // ~57ms per step (0.4s / 7 steps)
 
-        Task { @MainActor [weak self] in
+        wiggleTask = Task { @MainActor [weak self] in
             for offset in shakeOffsets {
-                guard let self = self, let panel = self.panel else { return }
-                var frame = originalFrame
-                frame.origin.x = originalFrame.origin.x + offset
-                panel.setFrame(frame, display: false)
+                guard !Task.isCancelled, let self = self, let panel = self.panel else { return }
+                // Only move sideways: typing can make the note taller while it shakes
+                panel.setFrameOrigin(NSPoint(x: restingX + offset, y: panel.frame.origin.y))
                 try? await Task.sleep(nanoseconds: interval)
             }
+            if !Task.isCancelled { self?.restingX = nil }
         }
     }
 
@@ -1094,6 +1124,10 @@ final class AnnotationPopoverController {
     func dismiss(animated: Bool = true) {
         removeClickOutsideMonitor()
         removeKeyboardMonitor()
+        keyboard?.stop()
+        keyboard = nil
+        wiggleTask?.cancel()
+        restingX = nil
         windowState?.onSizeChange = nil
         windowState = nil
         shownNoteID = nil
