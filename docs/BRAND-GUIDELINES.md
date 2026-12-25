@@ -148,8 +148,14 @@ When the toolbar is tucked away, it shows just the loupe on glass (`Views/LoupeM
 ### Inspection highlight
 Coral (`loupeHighlight`), drawn as a solid 2 pt outline with a soft coral glow (8 pt at 30%, 5 pt at 50%) and an 8% coral fill, corner radius 6.
 
+### Selections
+One note, one box, one number, whether the note is about one element or ten.
+- **The box** is the inspection highlight, around everything the note is about. With several elements its fill drops to 3%, and each element inside gets a light mark (a 1 pt coral outline and a 14% fill), so it's clear which ones are in.
+- **It shows when it's needed:** while a note is written or open, and while the pointer is on a note's number. Otherwise only the number shows, so notes don't cover the app being reviewed.
+- **While dragging,** the box is a thin 1 pt outline with a 6% fill, square enough to read as a selection (corner radius 3). What lights up inside it is exactly what the note will be about.
+
 ### Note badges
-20 pt circles on the noted element with a white number and a white outline (3 pt when hovered).
+20 pt circles with a white number and a white outline (3 pt when hovered), centered on the element's top-right corner, or just past it on a short line of text, so the words stay readable. With several elements it's the one nearest the box's top-right corner. On rows and menu items, which touch each other, the badge sits inside.
 - Open notes: **Coral, strong**.
 - Done: green with a white check.
 - Dismissed: grey.

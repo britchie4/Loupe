@@ -9,7 +9,8 @@
 ## What to check
 
 - `inspect_element` with the note's `number` finds the note's element where it is now, even if your change moved it, and reads it. Compare it with what the note asked for: a new title, value, role, or size (`frame`).
-- Loupe recognizes the element by its identifier, name or text. If your change renamed or removed it, `inspect_element` says Loupe can't find it and gives where it was last seen. Use `find_elements` with the new label to check it. The note's badge stays faded at that spot until the element turns up again, and the note's `onScreenNow` shows `"found": false`.
+- For a note about several elements, `inspect_element` returns `elements`, each with `found`. Check every one, not only the first. Requests such as "make these the same size" are about how they compare, so compare them with each other.
+- Loupe recognizes the element by its identifier, name or text. If your change renamed or removed it, `inspect_element` says Loupe can't find it and gives where it was last seen. Use `find_elements` with the new label to check it. The note's badge stays faded at that spot until the element turns up again (with several elements, only when none of them can be found), and the element's `onScreenNow` shows `"found": false`.
 - If `find_elements` says `"searchedWholeApp": false`, or the element sits in a long list that may need scrolling, an empty result doesn't mean the element is gone. Look closer with `inspect_element`, or ask the person to bring it into view.
 - Some visual changes (color, font weight, spacing) don't show up in what Loupe reads. Check what you can, such as the frame for size and spacing, and tell the person what to look at.
 

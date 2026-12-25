@@ -6,33 +6,17 @@ public struct FeedbackOutputGenerator {
 
     public init() {}
 
-    // MARK: - Element Naming
-
-    /// Generate element name for an annotation (always technical for agent output)
-    private func elementName(for annotation: Annotation) -> String {
-        annotation.displayLabel(style: .technical)
-    }
-
-    // MARK: - Search Patterns
-
-    /// Generate search patterns prioritized for identifier-first lookup
-    /// - Parameter annotation: The annotation to generate patterns for
-    /// - Returns: Array of regex patterns
-    private func searchPatterns(for annotation: Annotation) -> [String] {
-        annotation.searchPatterns
-    }
-
     // MARK: - Disambiguation
 
     /// Generate a disambiguation hint using sibling context
-    /// - Parameter annotation: The annotation to generate a hint for
+    /// - Parameter element: The element to generate a hint for
     /// - Returns: A prose hint string, or nil if no useful context is available
-    private func disambiguationHint(for annotation: Annotation) -> String? {
-        guard !annotation.siblings.isEmpty else { return nil }
+    private func disambiguationHint(for element: NoteElement) -> String? {
+        guard !element.siblings.isEmpty else { return nil }
 
         // Find the most descriptive nearby sibling (prefer one with a title)
-        let bestSibling = annotation.siblings.first { $0.title != nil && !($0.title?.isEmpty ?? true) }
-            ?? annotation.siblings.first { $0.identifier != nil && !($0.identifier?.isEmpty ?? true) }
+        let bestSibling = element.siblings.first { $0.title != nil && !($0.title?.isEmpty ?? true) }
+            ?? element.siblings.first { $0.identifier != nil && !($0.identifier?.isEmpty ?? true) }
 
         guard let sibling = bestSibling else { return nil }
 
@@ -46,11 +30,11 @@ public struct FeedbackOutputGenerator {
             return nil
         }
 
-        // Build the search term from the annotation's identifier or title
+        // Build the search term from the element's identifier or title
         let searchTerm: String
-        if let id = annotation.elementIdentifier, !id.isEmpty {
+        if let id = element.identifier, !id.isEmpty {
             searchTerm = id
-        } else if let name = ElementKind.accessibleName(title: annotation.elementTitle, description: annotation.elementDescription) {
+        } else if let name = ElementKind.accessibleName(title: element.title, description: element.description) {
             searchTerm = name
         } else {
             return nil
@@ -61,12 +45,13 @@ public struct FeedbackOutputGenerator {
 
     // MARK: - Format Generation
 
-    /// Generate detailed format output (location, search patterns, siblings, disambiguation)
-    private func generateDetailed(
+    /// The whole document. Forensic output adds each element's frame and accessibility attributes.
+    private func generate(
         annotations: [Annotation],
         appName: String,
         bundleIdentifier: String?,
-        windowTitle: String?
+        windowTitle: String?,
+        isForensic: Bool
     ) -> String {
         var output = ""
 
@@ -90,36 +75,20 @@ public struct FeedbackOutputGenerator {
         }
 
         for annotation in annotations {
-            let name = elementName(for: annotation)
-            output += "### \(annotation.badgeNumber). \(name)\n"
-            output += "**Location:** \(annotation.aiLocationString)\n"
+            // Always technical names, since this is read by agents
+            output += "### \(annotation.badgeNumber). \(annotation.displayLabel(style: .technical))\n"
+            let window = windowLine(for: annotation, isForensic: isForensic)
 
-            if let identifier = annotation.elementIdentifier, !identifier.isEmpty {
-                output += "**Identifier:** \(identifier)\n"
-            }
-
-            // Siblings (if available in the annotation)
-            if let siblings = annotation.siblingContext, !siblings.isEmpty {
-                output += "**Siblings:** \(siblings)\n"
-            }
-
-            // Window context
-            if let window = annotation.windowTitle {
-                output += "**Window:** \(window)\n"
-            }
-
-            // Search patterns
-            let patterns = searchPatterns(for: annotation)
-            if !patterns.isEmpty {
-                output += "**Search patterns:**\n"
-                for pattern in patterns {
-                    output += "- `\(pattern)`\n"
+            if annotation.isGroup {
+                output += "_This note is about all \(annotation.elements.count) elements below._\n"
+                output += window
+                for (index, element) in annotation.elements.enumerated() {
+                    output += "\n#### Element \(index + 1): \(element.displayLabel(style: .technical))\n"
+                    output += describe(element, isForensic: isForensic)
                 }
-            }
-
-            // Disambiguation hint
-            if let hint = disambiguationHint(for: annotation) {
-                output += "**Disambiguation:** \(hint)\n"
+                output += "\n"
+            } else {
+                output += describe(annotation.mainElement, window: window, isForensic: isForensic)
             }
 
             output += "**Feedback:** \(annotation.text)\n\n"
@@ -128,86 +97,58 @@ public struct FeedbackOutputGenerator {
         return output
     }
 
-    /// Generate forensic format output (detailed + all AX attributes and frame coordinates)
-    private func generateForensic(
-        annotations: [Annotation],
-        appName: String,
-        bundleIdentifier: String?,
-        windowTitle: String?
-    ) -> String {
-        var output = ""
+    private func windowLine(for annotation: Annotation, isForensic: Bool) -> String {
+        guard let window = annotation.windowTitle else { return "" }
+        if isForensic, let level = annotation.windowLevel {
+            return "**Window:** \(window) (level: \(level))\n"
+        }
+        return "**Window:** \(window)\n"
+    }
 
-        // Full header
-        output += "## App Feedback: \(appName)\n"
-        if let bundleId = bundleIdentifier {
-            output += "**Bundle ID:** \(bundleId)\n"
-        }
-        if let window = windowTitle {
-            output += "**Window:** \(window)\n"
-        }
-        if let screen = NSScreen.main {
-            let size = screen.frame.size
-            output += "**Screen:** \(Int(size.width))×\(Int(size.height))\n"
-        }
-        output += "\n"
+    /// Where an element is and how to find it in code
+    /// - Parameter window: The line about its window. A group says it once for all its elements.
+    private func describe(_ element: NoteElement, window: String = "", isForensic: Bool) -> String {
+        var output = "**Location:** \(element.aiLocationString)\n"
 
-        if annotations.isEmpty {
-            output += "_No annotations recorded._\n"
-            return output
+        if let identifier = element.identifier, !identifier.isEmpty {
+            output += "**Identifier:** \(identifier)\n"
         }
 
-        for annotation in annotations {
-            let name = elementName(for: annotation)
-            output += "### \(annotation.badgeNumber). \(name)\n"
-            output += "**Location:** \(annotation.aiLocationString)\n"
+        // The words in a list row, which rarely has a name
+        if let text = element.textInside, !text.isEmpty {
+            output += "**Text:** \(text.joined(separator: ", "))\n"
+        }
 
-            if let identifier = annotation.elementIdentifier, !identifier.isEmpty {
-                output += "**Identifier:** \(identifier)\n"
-            }
+        // Siblings (if available)
+        if let siblings = element.siblingContext, !siblings.isEmpty {
+            output += "**Siblings:** \(siblings)\n"
+        }
 
-            // Siblings
-            if let siblings = annotation.siblingContext, !siblings.isEmpty {
-                output += "**Siblings:** \(siblings)\n"
-            }
+        output += window
 
-            // Window context with level
-            if let window = annotation.windowTitle {
-                if let level = annotation.windowLevel {
-                    output += "**Window:** \(window) (level: \(level))\n"
-                } else {
-                    output += "**Window:** \(window)\n"
-                }
-            }
-
-            // Element frame
-            let frame = annotation.elementFrame
+        if isForensic {
+            let frame = element.frame
             output += "**Frame:** x=\(Int(frame.origin.x)), y=\(Int(frame.origin.y)), w=\(Int(frame.width)), h=\(Int(frame.height))\n"
 
-            // All attributes (forensic mode)
-            if let allAttrs = annotation.allAttributes, !allAttrs.isEmpty {
+            if let allAttrs = element.allAttributes, !allAttrs.isEmpty {
                 output += "**All Attributes:**\n"
                 for (key, value) in allAttrs.sorted(by: { $0.key < $1.key }) {
                     output += "- \(key): \(value)\n"
                 }
             }
-
-            // Search patterns
-            let patterns = searchPatterns(for: annotation)
-            if !patterns.isEmpty {
-                output += "**Search patterns:**\n"
-                for pattern in patterns {
-                    output += "- `\(pattern)`\n"
-                }
-            }
-
-            // Disambiguation hint
-            if let hint = disambiguationHint(for: annotation) {
-                output += "**Disambiguation:** \(hint)\n"
-            }
-
-            output += "**Feedback:** \(annotation.text)\n\n"
         }
 
+        let patterns = element.searchPatterns
+        if !patterns.isEmpty {
+            output += "**Search patterns:**\n"
+            for pattern in patterns {
+                output += "- `\(pattern)`\n"
+            }
+        }
+
+        if let hint = disambiguationHint(for: element) {
+            output += "**Disambiguation:** \(hint)\n"
+        }
         return output
     }
 
@@ -228,22 +169,13 @@ public struct FeedbackOutputGenerator {
         windowTitle: String?,
         settings: LoupeSettings
     ) -> String {
-        switch settings.outputFormat {
-        case .detailed:
-            return generateDetailed(
-                annotations: annotations,
-                appName: appName,
-                bundleIdentifier: bundleIdentifier,
-                windowTitle: windowTitle
-            )
-        case .forensic:
-            return generateForensic(
-                annotations: annotations,
-                appName: appName,
-                bundleIdentifier: bundleIdentifier,
-                windowTitle: windowTitle
-            )
-        }
+        generate(
+            annotations: annotations,
+            appName: appName,
+            bundleIdentifier: bundleIdentifier,
+            windowTitle: windowTitle,
+            isForensic: settings.outputFormat == .forensic
+        )
     }
 
     /// Generate markdown with default detailed format
@@ -253,11 +185,12 @@ public struct FeedbackOutputGenerator {
         bundleIdentifier: String?,
         windowTitle: String?
     ) -> String {
-        generateDetailed(
+        generate(
             annotations: annotations,
             appName: appName,
             bundleIdentifier: bundleIdentifier,
-            windowTitle: windowTitle
+            windowTitle: windowTitle,
+            isForensic: false
         )
     }
 

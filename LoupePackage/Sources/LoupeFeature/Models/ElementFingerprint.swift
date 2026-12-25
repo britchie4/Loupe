@@ -41,16 +41,21 @@ public struct ElementFingerprint: Equatable, Sendable {
         self.pathRoles = pathRoles
     }
 
-    public init(annotation: Annotation) {
+    public init(element: NoteElement) {
         self.init(
-            role: annotation.elementRole,
-            subrole: annotation.elementSubrole,
-            identifier: annotation.elementIdentifier,
-            title: annotation.elementTitle,
-            description: annotation.elementDescription,
-            value: annotation.elementValue,
-            pathRoles: annotation.hierarchyPath.map(\.role)
+            role: element.role,
+            subrole: element.subrole,
+            identifier: element.identifier,
+            title: element.title,
+            description: element.description,
+            value: element.value,
+            pathRoles: element.hierarchyPath.map(\.role)
         )
+    }
+
+    /// The note's element, or the first of a group
+    public init(annotation: Annotation) {
+        self.init(element: annotation.mainElement)
     }
 
     /// Whether there's anything to recognise the element by besides its role and place.
