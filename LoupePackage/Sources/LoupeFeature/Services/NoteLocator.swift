@@ -20,9 +20,9 @@ public struct NoteElementLocation: Equatable, Sendable {
         self.isMissing = isMissing
     }
 
-    /// Where the note's element was when the note was made
-    public init(note: Annotation) {
-        self.init(frame: note.elementFrame, windowOrigin: note.windowFrame?.origin)
+    /// Where a note's element was when the note was made
+    public init(element: NoteElement) {
+        self.init(frame: element.frame, windowOrigin: element.windowFrame?.origin)
     }
 
     /// The frame, moved by however far the window has moved since it was measured
@@ -42,7 +42,8 @@ public struct NoteElementLocation: Equatable, Sendable {
 /// paused in the debugger, can't stall Loupe. It only reads; it never presses or changes anything.
 @MainActor
 public final class NoteLocator {
-    /// Where each note's element is now, by note id. Notes Loupe hasn't checked yet are absent.
+    /// Where each note's elements are now, by element id. A note's first element goes by the
+    /// note's id. Elements Loupe hasn't checked yet are absent.
     public private(set) var locations: [UUID: NoteElementLocation] = [:]
 
     private let store: AnnotationStore
@@ -52,7 +53,7 @@ public final class NoteLocator {
     /// Bumped on every start, so a check still running for an earlier app is ignored
     private var generation = 0
     private var lastWindowSearch = Date.distantPast
-    /// Searches in a row that came up empty, per note
+    /// Searches in a row that came up empty, per element
     private var misses: [UUID: Int] = [:]
 
     static let checkInterval: TimeInterval = 1
@@ -93,37 +94,42 @@ public final class NoteLocator {
         isChecking = false
     }
 
-    /// Where to draw a note's badge: where Loupe last saw its element, or else where the
-    /// element was when the note was made, moved along with the window
+    /// Where to mark a note's element: where Loupe last saw it, or else where it was when the
+    /// note was made, moved along with the window
+    public func frame(for element: NoteElement, currentWindowFrame: CGRect?) -> CGRect {
+        (locations[element.id] ?? NoteElementLocation(element: element)).frame(currentWindowFrame: currentWindowFrame)
+    }
+
+    /// Where to mark a note's element, or the first of a group
     public func frame(for note: Annotation, currentWindowFrame: CGRect?) -> CGRect {
-        (locations[note.id] ?? NoteElementLocation(note: note)).frame(currentWindowFrame: currentWindowFrame)
+        frame(for: note.mainElement, currentWindowFrame: currentWindowFrame)
     }
 
     /// Whether Loupe looked for a note's element and couldn't find it
+    /// - Parameter id: The element's id, which for a note's first element is the note's
     public func isMissing(_ id: UUID) -> Bool {
         locations[id]?.isMissing ?? false
     }
 
-    /// Look for one note's element right away, searching every window if it isn't under its
-    /// badge. For agent tools that need the element's current spot.
-    /// - Returns: nil for notes Loupe doesn't follow
-    @discardableResult
-    func locateNow(_ note: Annotation, in app: TargetApp) async -> NoteElementLocation? {
-        guard Self.isTrackable(note) else { return nil }
+    /// Look for a note's elements right away, searching every window for any that aren't where
+    /// they were. For agent tools that need their current spots, which are then in `locations`.
+    func locateNow(_ note: Annotation, in app: TargetApp) async {
+        let targets = note.elements.filter(Self.isTrackable).map(target(for:))
+        guard !targets.isEmpty else { return }
         let element = UncheckedElement(element: Self.makeAppElement(pid: app.id))
-        let target = target(for: note)
         let result = await AXWork.run(on: AXWork.search) {
-            ElementSearch.locate([target], in: element.element, searchWindows: true)
+            ElementSearch.locate(targets, in: element.element, searchWindows: true)
         }
         if let result { apply(result, missingAfter: 1) }
-        return locations[note.id]
     }
 
-    /// Notes Loupe follows. Menus and menu bar items only exist while open,
+    /// Elements Loupe follows. Menus and menu bar items only exist while open,
     /// so their badges stay where they were made.
-    nonisolated static func isTrackable(_ note: Annotation) -> Bool {
-        !menuRoles.contains(note.elementRole) && !note.hierarchyPath.contains { menuRoles.contains($0.role) }
+    nonisolated static func isTrackable(_ element: NoteElement) -> Bool {
+        !menuRoles.contains(element.role) && !element.hierarchyPath.contains { menuRoles.contains($0.role) }
     }
+
+    nonisolated static func isTrackable(_ note: Annotation) -> Bool { isTrackable(note.mainElement) }
 
     /// Roles that only exist while a menu is open
     private nonisolated static let menuRoles: Set<String> = ["AXMenuBar", "AXMenuBarItem", "AXMenu", "AXMenuItem"]
@@ -132,8 +138,9 @@ public final class NoteLocator {
 
     private func check() {
         guard !isChecking, let appElement else { return }
-        locations = locations.filter { store.note(id: $0.key) != nil }
-        let targets = store.annotations.filter(Self.isTrackable).map(target(for:))
+        let elementIDs = store.elementIDs
+        locations = locations.filter { elementIDs.contains($0.key) }
+        let targets = store.annotations.flatMap(\.elements).filter(Self.isTrackable).map(target(for:))
         guard !targets.isEmpty else { return }
 
         let searchWindows = Date().timeIntervalSince(lastWindowSearch) >= Self.windowSearchInterval
@@ -157,27 +164,27 @@ public final class NoteLocator {
     /// Record what a search found
     /// - Parameter threshold: Empty searches in a row before an element counts as missing
     func apply(_ result: ElementSearchResult, missingAfter threshold: Int) {
-        let notes = Dictionary(store.annotations.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        for (id, frame) in result.found where notes[id] != nil {
+        let elements = Dictionary(store.annotations.flatMap(\.elements).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        for (id, frame) in result.found where elements[id] != nil {
             locations[id] = NoteElementLocation(frame: frame, windowOrigin: result.windowOrigin)
             misses[id] = 0
         }
         for id in result.notFound {
-            guard let note = notes[id] else { continue }
+            guard let element = elements[id] else { continue }
             let count = (misses[id] ?? 0) + 1
             misses[id] = count
             guard count >= threshold else { continue }
-            var location = locations[id] ?? NoteElementLocation(note: note)
+            var location = locations[id] ?? NoteElementLocation(element: element)
             location.isMissing = true
             locations[id] = location
         }
     }
 
-    private func target(for note: Annotation) -> ElementSearchTarget {
+    private func target(for element: NoteElement) -> ElementSearchTarget {
         ElementSearchTarget(
-            id: note.id,
-            fingerprint: ElementFingerprint(annotation: note),
-            lastSeen: locations[note.id] ?? NoteElementLocation(note: note)
+            id: element.id,
+            fingerprint: ElementFingerprint(element: element),
+            lastSeen: locations[element.id] ?? NoteElementLocation(element: element)
         )
     }
 
@@ -203,9 +210,9 @@ struct ElementSearchTarget: Sendable {
 struct ElementSearchResult: Equatable, Sendable {
     /// The top-left corner of the app's window during the search
     var windowOrigin: CGPoint?
-    /// Notes whose element was found, and its frame in AX coordinates
+    /// Elements that were found, and their frames in AX coordinates
     var found: [UUID: CGRect] = [:]
-    /// Notes whose element Loupe looked for everywhere it could and didn't find
+    /// Elements Loupe looked for everywhere it could and didn't find
     var notFound: Set<UUID> = []
     /// Whether the search went through the app's windows, not just the badges' spots
     var searchedWindows = false

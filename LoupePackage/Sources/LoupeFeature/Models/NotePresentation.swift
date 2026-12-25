@@ -72,11 +72,35 @@ public enum ElementKind {
         return sentence.prefix(1).uppercased() + sentence.dropFirst()
     }
 
+    /// Names for several of a kind that aren't just the name with an "s"
+    private static let plurals: [String: String] = [
+        "AXStaticText": "text labels",
+        "AXCheckBox": "checkboxes",
+        "AXComboBox": "combo boxes",
+        "AXTabGroup": "tab groups",
+    ]
+
+    /// What to call several elements together: "3 buttons", or "5 elements" when they're of
+    /// different kinds
+    public static func groupLabel(roles: [String], style: NamingStyle = .humanized) -> String {
+        switch style {
+        case .humanized:
+            let kinds = Set(roles.map { plurals[$0] ?? name(forRole: $0).lowercased() + "s" })
+            return "\(roles.count) \(kinds.count == 1 ? kinds.first! : "elements")"
+        case .technical:
+            return Set(roles).count == 1 ? "\(roles.count) × \(roles[0])" : "\(roles.count) elements"
+        }
+    }
+
     /// The plain-language name used everywhere Loupe shows an element: `Menu "Regular"`,
     /// or just `Button` when the element has no words of its own.
-    public static func label(role: String, title: String?, description: String? = nil, value: String?, identifier: String?) -> String {
+    public static func label(
+        role: String, title: String?, description: String? = nil, value: String?, textInside: [String]? = nil, identifier: String?
+    ) -> String {
         let kind = name(forRole: role)
-        guard let text = visibleText(title: title, description: description, value: value, identifier: identifier) else { return kind }
+        guard let text = visibleText(
+            title: title, description: description, value: value, textInside: textInside, identifier: identifier
+        ) else { return kind }
         return "\(kind) \u{201C}\(text)\u{201D}"
     }
 
@@ -116,11 +140,13 @@ public enum ElementKind {
     }
 
     /// The words a person sees on the element: its title, else its accessibility description
-    /// (where SwiftUI controls keep their text), else its value, else a readable identifier.
-    /// Long values are shortened to one line.
-    public static func visibleText(title: String?, description: String? = nil, value: String?, identifier: String?, limit: Int = 40) -> String? {
+    /// (where SwiftUI controls keep their text), else its value, else for a list row the first
+    /// words inside it, else a readable identifier. Long values are shortened to one line.
+    public static func visibleText(
+        title: String?, description: String? = nil, value: String?, textInside: [String]? = nil, identifier: String?, limit: Int = 40
+    ) -> String? {
         let readableIdentifier = identifier.flatMap { isReadableIdentifier($0) ? $0 : nil }
-        let candidates = [title, description, value, readableIdentifier]
+        let candidates = [title, description, value, textInside?.first, readableIdentifier]
         guard let raw = candidates.compactMap({ $0?.trimmingCharacters(in: .whitespacesAndNewlines) }).first(where: { !$0.isEmpty }) else {
             return nil
         }

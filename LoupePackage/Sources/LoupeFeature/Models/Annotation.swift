@@ -68,6 +68,8 @@ public struct Annotation: Identifiable, Equatable, Codable {
     /// Missing from notes saved before Loupe 2.0.
     public let elementDescription: String?
     public let elementValue: String?
+    /// The words inside a list row or cell, which rarely has a name of its own
+    public let elementTextInside: [String]?
     public let hierarchyPath: [HierarchyNode]
     public let windowTitle: String?
     /// Frame of the containing window when the note was made, so badges can follow the window
@@ -86,14 +88,12 @@ public struct Annotation: Identifiable, Equatable, Codable {
     public let windowLevel: Int?
     public let allAttributes: [String: String]?
 
-    // Region ID if this annotation was created from a multi-select region
-    public let regionId: UUID?
+    /// The rest of the elements, when the note was made on several at once. Missing from notes
+    /// on one element, including every note saved before groups existed.
+    public let otherElements: [NoteElement]?
 
     /// Sibling context as a formatted string (backward-compatible computed property)
-    public var siblingContext: String? {
-        guard !siblings.isEmpty else { return nil }
-        return siblings.map { $0.displayString }.joined(separator: ", ")
-    }
+    public var siblingContext: String? { mainElement.siblingContext }
 
     public init(
         id: UUID = UUID(),
@@ -106,6 +106,7 @@ public struct Annotation: Identifiable, Equatable, Codable {
         elementTitle: String? = nil,
         elementDescription: String? = nil,
         elementValue: String? = nil,
+        elementTextInside: [String]? = nil,
         hierarchyPath: [HierarchyNode] = [],
         windowTitle: String? = nil,
         windowFrame: CGRect? = nil,
@@ -117,7 +118,7 @@ public struct Annotation: Identifiable, Equatable, Codable {
         siblings: [SiblingInfo] = [],
         windowLevel: Int? = nil,
         allAttributes: [String: String]? = nil,
-        regionId: UUID? = nil
+        otherElements: [NoteElement]? = nil
     ) {
         self.id = id
         self.badgeNumber = badgeNumber
@@ -129,6 +130,7 @@ public struct Annotation: Identifiable, Equatable, Codable {
         self.elementTitle = elementTitle
         self.elementDescription = elementDescription
         self.elementValue = elementValue
+        self.elementTextInside = elementTextInside
         self.hierarchyPath = hierarchyPath
         self.windowTitle = windowTitle
         self.windowFrame = windowFrame
@@ -141,8 +143,35 @@ public struct Annotation: Identifiable, Equatable, Codable {
         self.siblings = siblings
         self.windowLevel = windowLevel
         self.allAttributes = allAttributes
-        self.regionId = regionId
+        self.otherElements = otherElements
     }
+
+    // MARK: Elements
+
+    /// The element kept in the note's own fields: the only one, or the first of a group
+    public var mainElement: NoteElement {
+        NoteElement(
+            id: id,
+            role: elementRole,
+            subrole: elementSubrole,
+            identifier: elementIdentifier,
+            title: elementTitle,
+            description: elementDescription,
+            value: elementValue,
+            textInside: elementTextInside,
+            frame: elementFrame,
+            windowFrame: windowFrame,
+            hierarchyPath: hierarchyPath,
+            siblings: siblings,
+            allAttributes: allAttributes
+        )
+    }
+
+    /// Every element the note is about, in reading order
+    public var elements: [NoteElement] { [mainElement] + (otherElements ?? []) }
+
+    /// The note is about several elements at once
+    public var isGroup: Bool { !(otherElements ?? []).isEmpty }
 
     /// The key notes are grouped under: the app's bundle ID, or its name when there is none
     public var appKey: String {
@@ -154,24 +183,15 @@ public struct Annotation: Identifiable, Equatable, Codable {
         hierarchyPath.aiLocationString
     }
 
-    /// Display label formatted according to the naming style
+    /// Display label formatted according to the naming style: the element's name, or for a
+    /// group how many there are ("3 buttons")
     /// - Parameter style: The naming style to use
-    /// - Returns: Formatted element name
     public func displayLabel(style: NamingStyle) -> String {
-        switch style {
-        case .humanized:
-            return ElementKind.label(role: elementRole, title: elementTitle, description: elementDescription, value: elementValue, identifier: elementIdentifier)
-        case .technical:
-            return ElementKind.technicalLabel(role: elementRole, identifier: elementIdentifier, title: elementTitle, description: elementDescription)
-        }
+        elements.displayLabel(style: style)
     }
 
     /// Search patterns that AI agents can use to find this element in code
-    public var searchPatterns: [String] {
-        SearchPatternGenerator.patterns(
-            identifier: elementIdentifier, title: elementTitle, description: elementDescription, value: elementValue, role: elementRole
-        )
-    }
+    public var searchPatterns: [String] { mainElement.searchPatterns }
 
     /// Display label for the element (defaults to humanized)
     public var displayLabel: String {
@@ -270,6 +290,11 @@ public final class AnnotationStore: ObservableObject {
         notesByApp.keys.filter { !(notesByApp[$0]?.isEmpty ?? true) }.sorted()
     }
 
+    /// Every element with a note, in any app
+    var elementIDs: Set<UUID> {
+        Set(notesByApp.values.joined().flatMap { [$0.id] + ($0.otherElements ?? []).map(\.id) })
+    }
+
     /// Find a note in any app
     public func note(id: UUID) -> Annotation? {
         for notes in notesByApp.values {
@@ -280,7 +305,7 @@ public final class AnnotationStore: ObservableObject {
 
     // MARK: - Editing
 
-    /// Add a new annotation for an element
+    /// Add a new note on one element
     public func addAnnotation(
         text: String,
         for element: AXElementInfo,
@@ -289,9 +314,34 @@ public final class AnnotationStore: ObservableObject {
         appName: String = "",
         bundleIdentifier: String? = nil
     ) -> Annotation {
+        addNote(
+            text,
+            on: NoteElement(element, allAttributes: allAttributes),
+            windowTitle: windowTitle,
+            windowLevel: element.windowLevel,
+            appName: appName,
+            bundleIdentifier: bundleIdentifier
+        )
+    }
+
+    /// Add a new note on an element, or on several at once
+    /// - Parameters:
+    ///   - element: The element, or the first of a group. The note takes its id.
+    ///   - others: The rest of the group, in reading order
+    @discardableResult
+    public func addNote(
+        _ text: String,
+        on element: NoteElement,
+        and others: [NoteElement] = [],
+        windowTitle: String? = nil,
+        windowLevel: Int? = nil,
+        appName: String = "",
+        bundleIdentifier: String? = nil
+    ) -> Annotation {
         let key = Self.appKey(bundleIdentifier: bundleIdentifier, appName: appName)
         let existing = notesByApp[key] ?? []
         let annotation = Annotation(
+            id: element.id,
             badgeNumber: (existing.map(\.badgeNumber).max() ?? 0) + 1,
             text: text,
             elementFrame: element.frame,
@@ -299,16 +349,18 @@ public final class AnnotationStore: ObservableObject {
             elementSubrole: element.subrole,
             elementIdentifier: element.identifier,
             elementTitle: element.title,
-            elementDescription: element.axDescription,
+            elementDescription: element.description,
             elementValue: element.value,
+            elementTextInside: element.textInside,
             hierarchyPath: element.hierarchyPath,
             windowTitle: windowTitle,
             windowFrame: element.windowFrame,
             appName: appName,
             bundleIdentifier: bundleIdentifier,
             siblings: element.siblings,
-            windowLevel: element.windowLevel,
-            allAttributes: allAttributes ?? element.allAttributes
+            windowLevel: windowLevel,
+            allAttributes: element.allAttributes,
+            otherElements: others.isEmpty ? nil : others
         )
         notesByApp[key, default: []].append(annotation)
         // The person has started over, and the new note took a cleared note's number

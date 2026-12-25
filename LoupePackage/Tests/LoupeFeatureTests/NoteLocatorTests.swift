@@ -163,11 +163,11 @@ struct NoteLocatorTests {
         #expect(AgentLinkTools.noteJSON(note)["element"]?["onScreenNow"] == .null)
 
         let moved = CGRect(x: 400, y: 300, width: 60, height: 24)
-        let found = AgentLinkTools.noteJSON(note, location: NoteElementLocation(frame: moved, windowOrigin: window.origin))
+        let found = AgentLinkTools.noteJSON(note, locations: [note.id: NoteElementLocation(frame: moved, windowOrigin: window.origin)])
         #expect(found["element"]?["onScreenNow"]?["found"] == true)
         #expect(found["element"]?["onScreenNow"]?["frame"]?["x"]?.doubleValue == 400)
 
-        let missing = AgentLinkTools.noteJSON(note, location: NoteElementLocation(frame: moved, windowOrigin: nil, isMissing: true))
+        let missing = AgentLinkTools.noteJSON(note, locations: [note.id: NoteElementLocation(frame: moved, windowOrigin: nil, isMissing: true)])
         #expect(missing["element"]?["onScreenNow"]?["found"] == false)
         #expect(missing["element"]?["onScreenNow"]?["lastSeenFrame"]?["y"]?.doubleValue == 300)
     }

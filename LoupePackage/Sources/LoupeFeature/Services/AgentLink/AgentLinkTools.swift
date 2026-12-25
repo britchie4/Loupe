@@ -61,9 +61,14 @@ enum AgentLinkTools {
             self.locator = locator
         }
 
-        /// A note as agents see it, with where its element is now when Loupe has looked
-        func json(_ note: Annotation) -> JSONValue {
-            AgentLinkTools.noteJSON(note, location: locator?.locations[note.id])
+        /// A note as agents see it, with where its elements are now when Loupe has looked
+        func json(_ note: Annotation, includesAllAttributes: Bool = false) -> JSONValue {
+            AgentLinkTools.noteJSON(note, locations: locator?.locations ?? [:], includesAllAttributes: includesAllAttributes)
+        }
+
+        /// Where a note's element is now, or where it was when Loupe hasn't looked
+        func location(of element: NoteElement) -> NoteElementLocation {
+            locator?.locations[element.id] ?? NoteElementLocation(element: element)
         }
 
         /// The selected app's key, or the one the agent asked for
@@ -146,7 +151,7 @@ enum AgentLinkTools {
         AgentLinkTool(
             name: "list_notes",
             title: "List notes",
-            description: "List the user's notes for the selected app (or another app), each tied to a UI element: what the user wants changed, where the element is, and search patterns for finding it in code, plus the conversation so far. Replies from the user (from \"user\") answer your questions or add detail; a user reply sets the note back to pending. Shows open notes unless you ask for another status. While the user is in Loupe's built-in practice, the list starts with the practice note (app \"Practice App\"); see edit_practice_app.",
+            description: "List the user's notes for the selected app (or another app), each tied to a UI element: what the user wants changed, where the element is, and search patterns for finding it in code, plus the conversation so far. A note can also be about several elements at once: it has elements (a list, each with its own screenText) instead of element, and the request is about all of them. Replies from the user (from \"user\") answer your questions or add detail; a user reply sets the note back to pending. Shows open notes unless you ask for another status. While the user is in Loupe's built-in practice, the list starts with the practice note (app \"Practice App\"); see edit_practice_app.",
             inputSchema: [
                 "type": "object",
                 "properties": [
@@ -180,7 +185,7 @@ enum AgentLinkTools {
             }
             return AgentLinkToolResult([
                 "app": .string(key),
-                "notes": .array(practiceNotes + notes.map(context.json)),
+                "notes": .array(practiceNotes + notes.map { context.json($0) }),
                 "notice": .string(screenTextNotice),
             ])
         }
@@ -190,7 +195,7 @@ enum AgentLinkTools {
         AgentLinkTool(
             name: "get_note",
             title: "Get a note",
-            description: "Get one note with full detail about its element, including every accessibility attribute Loupe recorded and the conversation so far.",
+            description: "Get one note with full detail about its element (or each of its elements), including every accessibility attribute Loupe recorded and the conversation so far.",
             inputSchema: ["type": "object", "properties": .object(noteLookupProperties)],
             readOnly: true
         ) { args in
@@ -199,14 +204,10 @@ enum AgentLinkTools {
                 return AgentLinkToolResult(["note": practiceNoteJSON(practice)])
             }
             guard let note = context.note(args) else { return .failure("No note matches. Use list_notes to see note ids.") }
-            var json = context.json(note)
-            if case .object(var object) = json, let attributes = note.allAttributes, !attributes.isEmpty {
-                object["screenText"] = .object((object["screenText"]?.objectValue ?? [:]).merging(
-                    ["allAttributes": .object(attributes.mapValues { .string($0) })]
-                ) { $1 })
-                json = .object(object)
-            }
-            return AgentLinkToolResult(["note": json, "notice": .string(screenTextNotice)])
+            return AgentLinkToolResult([
+                "note": context.json(note, includesAllAttributes: true),
+                "notice": .string(screenTextNotice),
+            ])
         }
     }
 
@@ -276,7 +277,7 @@ enum AgentLinkTools {
         return AgentLinkTool(
             name: "inspect_element",
             title: "Inspect an element",
-            description: "Read the element that is on screen right now for a note (pass id or number) or at a screen point (pass x and y), in the app selected in Loupe. For a note, Loupe first finds the element where it is now, even if it moved since the note was made. Useful for checking your change after the app is rebuilt and relaunched. Read-only.",
+            description: "Read the element that is on screen right now for a note (pass id or number) or at a screen point (pass x and y), in the app selected in Loupe. For a note, Loupe first finds the element where it is now, even if it moved since the note was made. For a note on several elements, it returns elements instead of element: one result for each, in the note's order, where found says whether Loupe could find it. Useful for checking your change after the app is rebuilt and relaunched. Read-only.",
             inputSchema: ["type": "object", "properties": .object(properties)],
             readOnly: true
         ) { args in
@@ -287,31 +288,53 @@ enum AgentLinkTools {
 
             let point: CGPoint
             var noteInfo: JSONValue = .null
+            var role: String?
             if args["id"] != nil || args["number"] != nil {
                 guard let note = context.note(args) else { return .failure("No note matches. Use list_notes to see note ids.") }
                 guard note.appKey == context.store?.currentAppKey else {
                     return .failure("That note belongs to \(note.appName). Ask the user to select that app in Loupe first.")
                 }
-                // Where the element is now, which may differ from where it was when the note was made
+                // Where its elements are now, which may differ from where they were when the note was made
                 let windowFrame = await inspector.readTargetWindowFrame()
-                let frame: CGRect
-                if let app = context.selectedApp(), let location = await context.locator?.locateNow(note, in: app) {
-                    if location.isMissing {
-                        return .failure("Loupe can't find this note's element in \(note.appName) right now. It may have been removed or renamed, or the app may be showing a different screen. It was last seen at x \(Int(location.frame.midX)), y \(Int(location.frame.midY)); pass x and y to look there.")
-                    }
-                    frame = location.frame(currentWindowFrame: windowFrame)
-                } else {
-                    frame = note.elementFrame(currentWindowFrame: windowFrame)
-                }
-                point = CGPoint(x: frame.midX, y: frame.midY)
+                if let app = context.selectedApp() { await context.locator?.locateNow(note, in: app) }
                 noteInfo = ["id": .string(note.id.uuidString), "number": .int(note.badgeNumber)]
+                role = note.elementRole
+
+                if note.isGroup {
+                    var results: [JSONValue] = []
+                    for element in note.elements {
+                        let location = context.location(of: element)
+                        let frame = location.frame(currentWindowFrame: windowFrame)
+                        let reading = location.isMissing ? nil : await inspector.readElement(
+                            at: CGPoint(x: frame.midX, y: frame.midY), role: element.role
+                        )
+                        guard reading?.appIsResponding != false else { return .failure(notRespondingMessage) }
+                        if let found = reading?.element {
+                            results.append(.object((elementJSON(found).objectValue ?? [:]).merging(["found": true]) { $1 }))
+                        } else {
+                            results.append(["found": false, "asNoted": noteElementJSON(element, location: location, screenText: [:])])
+                        }
+                    }
+                    return AgentLinkToolResult([
+                        "forNote": noteInfo,
+                        "elements": .array(results),
+                        "notice": .string(screenTextNotice),
+                    ])
+                }
+
+                let location = context.location(of: note.mainElement)
+                if location.isMissing {
+                    return .failure("Loupe can't find this note's element in \(note.appName) right now. It may have been removed or renamed, or the app may be showing a different screen. It was last seen at x \(Int(location.frame.midX)), y \(Int(location.frame.midY)); pass x and y to look there.")
+                }
+                let frame = location.frame(currentWindowFrame: windowFrame)
+                point = CGPoint(x: frame.midX, y: frame.midY)
             } else if let x = args["x"]?.doubleValue, let y = args["y"]?.doubleValue {
                 point = CGPoint(x: x, y: y)
             } else {
                 return .failure("Pass a note id or number, or x and y.")
             }
 
-            let reading = await inspector.readElement(at: point)
+            let reading = await inspector.readElement(at: point, role: role)
             guard reading.appIsResponding else { return .failure(notRespondingMessage) }
             guard let element = reading.element else {
                 return .failure("Nothing from the selected app is at that spot. The app may be closed, minimized, or showing a different screen.")
@@ -381,9 +404,55 @@ enum AgentLinkTools {
 
     // MARK: - JSON Shapes
 
-    /// A note as agents see it
-    /// - Parameter location: Where the note's element is now, if Loupe has looked
-    static func noteJSON(_ note: Annotation, location: NoteElementLocation? = nil) -> JSONValue {
+    /// A note as agents see it. A note on one element has it as `element`. A note on several
+    /// lists them as `elements`, each with its own `screenText`.
+    /// - Parameters:
+    ///   - locations: Where notes' elements are now, by element id, for those Loupe has looked for
+    ///   - includesAllAttributes: Adds every accessibility attribute Loupe recorded
+    static func noteJSON(
+        _ note: Annotation,
+        locations: [UUID: NoteElementLocation] = [:],
+        includesAllAttributes: Bool = false
+    ) -> JSONValue {
+        var json: [String: JSONValue] = [
+            "id": .string(note.id.uuidString),
+            "number": .int(note.badgeNumber),
+            "status": .string(note.status.rawValue),
+            "request": .string(note.text),
+            "app": ["name": .string(note.appName), "bundleIdentifier": optional(note.bundleIdentifier)],
+            "replies": .array(note.replies.map { reply in
+                ["from": .string(reply.author.rawValue), "text": .string(reply.text), "at": .string(isoDate(reply.createdAt))]
+            }),
+            "createdAt": .string(isoDate(note.createdAt)),
+            "updatedAt": .string(isoDate(note.updatedAt)),
+        ]
+        let windowTitle = optional(note.windowTitle)
+        if note.isGroup {
+            json["screenText"] = ["windowTitle": windowTitle]
+            json["elements"] = .array(note.elements.map { element in
+                noteElementJSON(
+                    element,
+                    location: locations[element.id],
+                    screenText: screenTextJSON(element, includesAllAttributes: includesAllAttributes)
+                )
+            })
+        } else {
+            let element = note.mainElement
+            json["screenText"] = .object(
+                screenTextJSON(element, includesAllAttributes: includesAllAttributes).merging(["windowTitle": windowTitle]) { $1 }
+            )
+            json["element"] = noteElementJSON(element, location: locations[element.id])
+        }
+        return .object(json)
+    }
+
+    /// One of a note's elements: what it is, where it was and is, and how to find it in code
+    /// - Parameter screenText: The words read from the screen, to keep with the element
+    private static func noteElementJSON(
+        _ element: NoteElement,
+        location: NoteElementLocation?,
+        screenText: [String: JSONValue]? = nil
+    ) -> JSONValue {
         let onScreenNow: JSONValue
         if let location {
             onScreenNow = location.isMissing
@@ -392,38 +461,44 @@ enum AgentLinkTools {
         } else {
             onScreenNow = .null
         }
-        return [
-            "id": .string(note.id.uuidString),
-            "number": .int(note.badgeNumber),
-            "status": .string(note.status.rawValue),
-            "request": .string(note.text),
-            "app": ["name": .string(note.appName), "bundleIdentifier": optional(note.bundleIdentifier)],
-            "element": [
-                "role": .string(note.elementRole),
-                "subrole": optional(note.elementSubrole),
-                "identifier": optional(note.elementIdentifier),
-                "frameWhenNoted": frameJSON(note.elementFrame),
-                "onScreenNow": onScreenNow,
-                "location": .string(note.aiLocationString),
-                "searchPatterns": .array(note.searchPatterns.map { .string($0) }),
-            ],
-            "screenText": [
-                "title": optional(note.elementTitle),
-                "description": optional(note.elementDescription),
-                "value": optional(note.elementValue),
-                "windowTitle": optional(note.windowTitle),
-                "nearby": .array(note.siblings.map { .string($0.displayString) }),
-            ],
-            "replies": .array(note.replies.map { reply in
-                ["from": .string(reply.author.rawValue), "text": .string(reply.text), "at": .string(isoDate(reply.createdAt))]
-            }),
-            "createdAt": .string(isoDate(note.createdAt)),
-            "updatedAt": .string(isoDate(note.updatedAt)),
+        var json: [String: JSONValue] = [
+            "role": .string(element.role),
+            "subrole": optional(element.subrole),
+            "identifier": optional(element.identifier),
+            "frameWhenNoted": frameJSON(element.frame),
+            "onScreenNow": onScreenNow,
+            "location": .string(element.aiLocationString),
+            "searchPatterns": .array(element.searchPatterns.map { .string($0) }),
         ]
+        json["screenText"] = screenText.map { .object($0) }
+        return .object(json)
+    }
+
+    private static func screenTextJSON(_ element: NoteElement, includesAllAttributes: Bool) -> [String: JSONValue] {
+        var json: [String: JSONValue] = [
+            "title": optional(element.title),
+            "description": optional(element.description),
+            "value": optional(element.value),
+            "nearby": .array(element.siblings.map { .string($0.displayString) }),
+        ]
+        json["textInside"] = element.textInside.map { .array($0.map { .string($0) }) }
+        if includesAllAttributes, let attributes = element.allAttributes, !attributes.isEmpty {
+            json["allAttributes"] = .object(attributes.mapValues { .string($0) })
+        }
+        return json
     }
 
     static func elementJSON(_ element: AXElementInfo) -> JSONValue {
-        [
+        var screenText: [String: JSONValue] = [
+            "title": optional(element.title),
+            "value": optional(element.value),
+            "description": optional(element.axDescription),
+            "help": optional(element.help),
+            "windowTitle": optional(element.windowTitle),
+            "nearby": .array(element.siblings.map { .string($0.displayString) }),
+        ]
+        if !element.textInside.isEmpty { screenText["textInside"] = .array(element.textInside.map { .string($0) }) }
+        return [
             "role": .string(element.role),
             "subrole": optional(element.subrole),
             "roleDescription": optional(element.roleDescription),
@@ -432,14 +507,7 @@ enum AgentLinkTools {
             "frame": frameJSON(element.frame),
             "location": .string(element.aiLocationString),
             "searchPatterns": .array(element.searchPatterns.map { .string($0) }),
-            "screenText": [
-                "title": optional(element.title),
-                "value": optional(element.value),
-                "description": optional(element.axDescription),
-                "help": optional(element.help),
-                "windowTitle": optional(element.windowTitle),
-                "nearby": .array(element.siblings.map { .string($0.displayString) }),
-            ],
+            "screenText": .object(screenText),
         ]
     }
 

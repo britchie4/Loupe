@@ -65,6 +65,7 @@ public final class LoupeSettings {
         static let namingStyle = "loupe.namingStyle"
         static let agentLinkEnabled = "loupe.agentLinkEnabled"
         static let notifyOnAgentQuestions = "loupe.notifyOnAgentQuestions"
+        static let hasPickedSeveral = "loupe.hasPickedSeveral"
     }
 
     /// Posted when Agent Link is turned on or off
@@ -101,6 +102,13 @@ public final class LoupeSettings {
         }
     }
 
+    /// The person has picked several elements at once, so the hover label can stop saying how
+    var hasPickedSeveral: Bool {
+        didSet {
+            UserDefaults.standard.set(hasPickedSeveral, forKey: Keys.hasPickedSeveral)
+        }
+    }
+
     // MARK: - Initialization
 
     public init() {
@@ -121,6 +129,7 @@ public final class LoupeSettings {
 
         self.agentLinkEnabled = UserDefaults.standard.bool(forKey: Keys.agentLinkEnabled)
         self.notifyOnAgentQuestions = UserDefaults.standard.object(forKey: Keys.notifyOnAgentQuestions) as? Bool ?? true
+        self.hasPickedSeveral = UserDefaults.standard.bool(forKey: Keys.hasPickedSeveral)
     }
 
     // MARK: - Reset
