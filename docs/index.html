@@ -12,10 +12,10 @@
 <meta property="og:image" content="https://loupemac.app/social-preview.png">
 <meta property="og:image:width" content="1280">
 <meta property="og:image:height" content="640">
-<meta property="og:image:alt" content="Loupe. Point at your Mac app. Your agent fixes it. Beside the headline, a note on a Mac app's Save Plan button, where the agent asks a follow-up question.">
+<meta property="og:image:alt" content="Loupe. Point at your Mac app. Your agent fixes it. Beside the headline, one note covers three buttons in a Mac app, and the agent asks a follow-up question.">
 <meta property="og:site_name" content="Loupe">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:image:alt" content="Loupe. Point at your Mac app. Your agent fixes it. Beside the headline, a note on a Mac app's Save Plan button, where the agent asks a follow-up question.">
+<meta name="twitter:image:alt" content="Loupe. Point at your Mac app. Your agent fixes it. Beside the headline, one note covers three buttons in a Mac app, and the agent asks a follow-up question.">
 <link rel="canonical" href="https://loupemac.app/">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="icon" type="image/svg+xml" href="icon.svg">
@@ -831,7 +831,7 @@ footer nav{display:flex;flex-wrap:wrap;gap:20px}
       [2.85, 3.5, function () { return mid(el['s-btn'], 0.8, 0.75); }],
       [6.5, 6.95, function () { return mid(el['n-add']); }],
       [7.2, 7.8, function () { return [700, 560]; }],
-      [9.0, 9.5, function () { var q = box(el['s-btn']); return [q.x + q.w - 8, q.y + q.h / 2]; }],
+      [9.0, 9.5, function () { var q = box(el['s-btn']); return [q.x + q.w + 2, q.y]; }],
       [10.1, 10.65, function () { return mid(el['n-field'], 0.3, 0.5); }],
       [12.2, 12.48, function () { return mid(el['n-sendb']); }],
       [12.8, 13.4, function () { return [730, 610]; }],
@@ -871,11 +871,11 @@ footer nav{display:flex;flex-wrap:wrap;gap:20px}
       ring.style.opacity = op; lab.style.opacity = t < 3.9 ? op : 0;
       if (target) { var r = box(target); ring.style.left = (r.x - 3) + 'px'; ring.style.top = (r.y - 3) + 'px'; ring.style.width = (r.w + 6) + 'px'; ring.style.height = (r.h + 6) + 'px'; if (lab.getAttribute('data-k') !== label) { lab.innerHTML = label; lab.setAttribute('data-k', label); } lab.style.left = (r.x - 3) + 'px'; lab.style.top = (r.y - 3 - 30) + 'px'; }
 
-      /* badge */
+      /* badge, on the button's corner like in the app, so it never covers the word */
       var bd = el['s-badge'], bb = box(b), isDone = t >= 15.9;
       var popAt = isDone ? 15.9 : 7.05, k = out(pr(t, popAt, popAt + 0.3));
       bd.style.opacity = t >= 7.05 ? 1 : 0;
-      bd.style.transform = 'translate(' + (bb.x + bb.w - 18) + 'px,' + (bb.y + bb.h / 2 - 12) + 'px) scale(' + (t >= 7.05 ? 0.5 + 0.5 * k + 0.25 * Math.sin(Math.PI * k) : 0.5) + ')';
+      bd.style.transform = 'translate(' + (bb.x + bb.w - 8) + 'px,' + (bb.y - 12) + 'px) scale(' + (t >= 7.05 ? 0.5 + 0.5 * k + 0.25 * Math.sin(Math.PI * k) : 0.5) + ')';
       bd.style.background = isDone ? '#2fb457' : '#d63d1f';
       var mark = isDone ? '<svg viewBox="0 0 12 12"><path d="M2.5 6.4l2.4 2.4 4.6-5.2"/></svg>' : '1';
       if (bd.getAttribute('data-k') !== mark) { bd.innerHTML = mark; bd.setAttribute('data-k', mark); }

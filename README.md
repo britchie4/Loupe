@@ -16,9 +16,9 @@
 Loupe is a free Mac app I built for working with coding agents. You point at a button, label or menu in a running Mac app, write what you want changed, and your agent gets a note that says exactly which one you meant. I made it for myself to speed up Mac app development with Claude Code. Hopefully you find it useful too.
 
 <p align="center">
-  <img src="docs/loupe-note.jpg" width="720" alt="Loupe on a sample Mac app: a note pinned to the Save Plan button, with the agent's question and a field to answer it">
+  <img src="docs/loupe-note.jpg" width="720" alt="Loupe on a sample Mac app: one note about the Share, Print and Save Plan buttons, with a box around all three, the agent's question and a field to answer it">
 </p>
-<p align="center"><sub>Loupe on a sample app. The note is pinned to the Save Plan button, and the agent has asked a question on it.</sub></p>
+<p align="center"><sub>Loupe on a sample app. One note covers all three buttons, and the agent has asked a question on it.</sub></p>
 
 ## How it works
 
