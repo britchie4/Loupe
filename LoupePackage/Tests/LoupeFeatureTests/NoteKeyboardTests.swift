@@ -336,6 +336,210 @@ struct NoteKeyboardTests {
         await keyboard.task?.value
     }
 
+    // MARK: The app is closed and opened again
+
+    /// It comes to the front, and its windows open a little later
+    private func openApp(windowAfter delay: Int = 300) {
+        mac.frontApp = FakeMac.inspectedApp
+        mac.noteHasKeyboard = false
+        mac.hasWindow = false
+        mac.at(mac.time + delay) {
+            $0.hasWindow = true
+            $0.noteHasKeyboard = false
+        }
+        keyboard.appIsOpening(as: FakeMac.inspectedApp)
+    }
+
+    @Test func typingGoesOnInLoupeWhenTheAppCloses() async {
+        mac.frontApp = 999
+        mac.noteHasKeyboard = false
+        keyboard.appDidQuit()
+        // At once, since the next letter may be on its way
+        #expect(mac.frontApp == FakeMac.loupe)
+        #expect(mac.noteHasKeyboard)
+        await keyboard.task?.value
+        #expect(mac.frontApp == FakeMac.loupe)
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func theNoteKeepsAskingWhenLoupeIsRefusedAtFirst() async {
+        mac.frontApp = 999
+        mac.noteHasKeyboard = false
+        mac.refusesLoupeUntil = 120
+        keyboard.appDidQuit()
+        await keyboard.task?.value
+        #expect(mac.frontApp == FakeMac.loupe)
+        #expect(mac.noteHasKeyboard)
+        #expect(mac.time < 500)
+    }
+
+    @Test func typingGoesOnInTheNoteUntilLoupeIsInFront() async {
+        mac.frontApp = 999
+        mac.noteHasKeyboard = false
+        mac.refusesLoupeUntil = 400
+        keyboard.appDidQuit()
+        #expect(mac.noteHasKeyboard)
+        mac.at(100) {
+            $0.noteHasKeyboard = false
+            keyboard.noteLostKeyboard()
+            #expect($0.noteHasKeyboard)
+        }
+        await keyboard.task?.value
+        // From then on, it's something the person did
+        mac.noteHasKeyboard = false
+        keyboard.noteLostKeyboard()
+        #expect(!mac.noteHasKeyboard)
+    }
+
+    @Test func goingToAnotherAppAsTheAppClosesEndsTheWatch() async {
+        mac.frontApp = 999
+        mac.refusesLoupeUntil = 400
+        keyboard.appDidQuit()
+        mac.at(100) { _ in keyboard.stop() }
+        await keyboard.task?.value
+        mac.noteHasKeyboard = false
+        keyboard.noteLostKeyboard()
+        #expect(!mac.noteHasKeyboard)
+        #expect(mac.frontApp == 999)
+    }
+
+    /// macOS can bring a few apps forward before it settles, and none of them is the person's doing
+    @Test func appsThatComeForwardAsTheAppClosesAreNotThePersonLeaving() async {
+        keyboard.appDidQuit()
+        #expect(keyboard.isTakingAppsPlace)
+        mac.isMouseDown = true
+        #expect(!keyboard.isTakingAppsPlace)
+        mac.isMouseDown = false
+        await keyboard.task?.value
+        #expect(!keyboard.isTakingAppsPlace)
+    }
+
+    @Test func anAppThatIsBackAlreadyKeepsItsPlaceInFront() async {
+        mac.frontApp = 999
+        mac.refusesLoupeUntil = 400
+        keyboard.appDidQuit()
+        let takingItsPlace = keyboard.task
+        mac.at(100) {
+            $0.frontApp = 200
+            $0.noteHasKeyboard = false
+            keyboard.appIsOpening(as: 200, cameForward: true)
+            #expect($0.noteHasKeyboard)
+        }
+        await takingItsPlace?.value
+        await keyboard.opening?.value
+        #expect(mac.frontApp == 200)
+        #expect(mac.noteHasKeyboard)
+        #expect(!keyboard.isTakingAppsPlace)
+    }
+
+    @Test func anAppThatOpensAgainDoesNotTakeTheKeyboard() async {
+        openApp()
+        await keyboard.opening?.value
+        #expect(mac.takenAt == [0, 300])
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func theNoteTakesTheKeyboardBackAtOnceWhileTheAppOpens() async {
+        openApp()
+        mac.at(600) {
+            $0.noteHasKeyboard = false
+            keyboard.noteLostKeyboard()
+            #expect($0.noteHasKeyboard)
+        }
+        await keyboard.opening?.value
+        // Once the app has settled, it's something the person did
+        mac.noteHasKeyboard = false
+        keyboard.noteLostKeyboard()
+        #expect(!mac.noteHasKeyboard)
+    }
+
+    @Test func aRestartedAppIsFollowedUnderItsNewProcessID() async {
+        mac.frontApp = 200
+        mac.noteHasKeyboard = false
+        keyboard.appIsOpening(as: 200)
+        await keyboard.opening?.value
+        #expect(mac.takenAt == [0])
+    }
+
+    /// The note can hear about it before macOS says which app is in front
+    @Test func anAppThatJustCameForwardLosesTheKeyboardRightAway() {
+        mac.frontApp = 999
+        mac.noteHasKeyboard = false
+        keyboard.appIsOpening(as: FakeMac.inspectedApp, cameForward: true)
+        #expect(mac.takenAt == [0])
+        keyboard.noteIsClosing()
+    }
+
+    @Test func aClickWhileTheAppOpensOrClosesGetsTheKeyboard() async {
+        openApp()
+        mac.at(600) {
+            $0.isMouseDown = true
+            $0.noteHasKeyboard = false
+            keyboard.noteLostKeyboard()
+            #expect(!$0.noteHasKeyboard)
+            keyboard.mouseWentDown(mouse(.leftMouseDown))
+        }
+        await keyboard.opening?.value
+        #expect(mac.takenAt == [0, 300])
+
+        keyboard.appDidQuit()
+        mac.noteHasKeyboard = false
+        keyboard.noteLostKeyboard()
+        #expect(!mac.noteHasKeyboard)
+        keyboard.noteIsClosing()
+    }
+
+    @Test func theNoteWaitsForAnAppThatIsSlowToOpen() async {
+        openApp(windowAfter: 9_000)
+        await keyboard.opening?.value
+        #expect(mac.takenAt == [0, 9_000])
+        // And lets go once it's settled
+        #expect(mac.time < 12_000)
+    }
+
+    @Test func anAppThatNeverOpensAWindowIsLeftAloneAfterAWhile() async {
+        openApp(windowAfter: 50_000)
+        await keyboard.opening?.value
+        #expect(mac.time < 31_000)
+    }
+
+    @Test func aMenuInAnAppThatJustOpenedIsLeftOpen() async {
+        openApp()
+        mac.at(500) {
+            $0.isMenuOpen = true
+            $0.noteHasKeyboard = false
+        }
+        mac.at(1_500) { $0.isMenuOpen = false }
+        await keyboard.opening?.value
+        #expect(mac.takenAt == [0, 300, 1_500])
+    }
+
+    @Test func anAppThatOpensInTheBackgroundChangesNothing() async {
+        openApp()
+        mac.frontApp = 999
+        await keyboard.opening?.value
+        #expect(mac.takenAt.isEmpty)
+    }
+
+    @Test func clickingInTheAppEndsTheWatchOnIt() async {
+        openApp()
+        mac.at(600) {
+            keyboard.mouseWentDown(mouse(.leftMouseDown))
+            $0.noteHasKeyboard = false
+        }
+        await keyboard.opening?.value
+        // Up to the click to give it back, once the button is up
+        #expect(mac.takenAt == [0, 300])
+        #expect(!mac.noteHasKeyboard)
+    }
+
+    @Test func aNoteClosedWhileTheAppOpensNeverTakesTheKeyboard() async {
+        openApp()
+        mac.at(200) { _ in keyboard.noteIsClosing() }
+        await keyboard.opening?.value
+        #expect(mac.takenAt == [0])
+    }
+
     // MARK: Starting over
 
     @Test func aNewClickReplacesTheWaitForACopy() async {
@@ -375,7 +579,13 @@ struct NoteKeyboardTests {
 @MainActor
 private final class FakeMac: NoteSurroundings {
     static let inspectedApp: pid_t = 100
+    static let loupe: pid_t = 1
 
+    /// The app in front
+    var frontApp = inspectedApp
+    /// macOS doesn't let Loupe come to the front before this
+    var refusesLoupeUntil = 0
+    var hasWindow = true
     var noteHasKeyboard = true
     /// The note is out of sight while the person uses another app
     var isNoteOnScreen = true {
@@ -383,6 +593,7 @@ private final class FakeMac: NoteSurroundings {
     }
     var clicked: ClickedWindow? = ClickedWindow(number: 1, app: inspectedApp, frame: CGRect(x: 0, y: 0, width: 400, height: 300))
     var isMenuOpen = false
+    var isMouseDown = false
     var selectedText = false
     var copyCount = 0 {
         didSet { copiedAt = time }
@@ -419,6 +630,12 @@ private final class FakeMac: NoteSurroundings {
     func window(at point: NSPoint) -> ClickedWindow? { clicked }
     func frame(of window: ClickedWindow) -> CGRect? { clicked?.frame }
     func isMenuOpen(in app: pid_t) -> Bool { isMenuOpen }
+    func isInFront(_ app: pid_t) -> Bool { frontApp == app }
+    func hasWindow(_ app: pid_t) -> Bool { hasWindow }
+    var isLoupeInFront: Bool { frontApp == Self.loupe }
+    func bringLoupeToFront() {
+        if time >= refusesLoupeUntil { frontApp = Self.loupe }
+    }
     func isTextSelected(in app: pid_t, clickedAt point: NSPoint) async -> Bool {
         whenAsked()
         return selectedText
