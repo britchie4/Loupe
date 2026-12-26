@@ -22,7 +22,7 @@ final class NoteKeyboard {
     private let surroundings: any NoteSurroundings
     /// The click in progress: where the button went down, in which window, and the drag count then
     private var press: (point: NSPoint, window: ClickedWindow, drags: Int)?
-    /// Getting the keyboard back after the last click
+    /// Getting the keyboard back after the last click, until that's done
     private(set) var task: Task<Void, Never>?
 
     init(inspectedApp: pid_t, surroundings: any NoteSurroundings) {
@@ -37,7 +37,7 @@ final class NoteKeyboard {
         let point = event.locationInWindow
         guard let window = surroundings.window(at: point), window.app == inspectedApp else { return }
         // Leave the app alone while the button is down
-        task?.cancel()
+        stop()
         press = (point, window, surroundings.dragCount)
     }
 
@@ -55,23 +55,44 @@ final class NoteKeyboard {
             && surroundings.dragCount == press.drags
         let opensMenu = event.type == .rightMouseUp || event.modifierFlags.contains(.control)
         let copies = surroundings.copyCount
-        task = Task { [weak self] in
-            try? await self?.takeBack(selectingFrom: maySelectText ? press.point : nil, opensMenu: opensMenu, copies: copies)
-        }
+        start { try await $0.takeBack(selectingFrom: maySelectText ? press.point : nil, opensMenu: opensMenu, copies: copies) }
     }
 
-    /// The note is closing
+    /// The note is back on screen because the person came back to the app. A click that brought
+    /// them back is the app's to handle first, like any other, and is already being seen to.
+    func noteCameBack() {
+        guard press == nil, task == nil else { return }
+        start { try await $0.takeBack(isAppIdle: true) }
+    }
+
+    /// The note is closing, or making way for another app
     func stop() {
         press = nil
         task?.cancel()
+        task = nil
+    }
+
+    private func start(_ work: @escaping @MainActor (NoteKeyboard) async throws -> Void) {
+        stop()
+        task = Task { [weak self] in
+            guard let self else { return }
+            try? await work(self)
+            if !Task.isCancelled { self.task = nil }
+        }
     }
 
     /// - Parameters:
     ///   - start: Where the click started, if it may have selected text
     ///   - copies: The copy count when the button came up
-    private func takeBack(selectingFrom start: NSPoint?, opensMenu: Bool, copies: Int) async throws {
+    ///   - isAppIdle: There was no click, so the app isn't opening a menu
+    private func takeBack(
+        selectingFrom start: NSPoint? = nil,
+        opensMenu: Bool = false,
+        copies: Int = 0,
+        isAppIdle: Bool = false
+    ) async throws {
         /// The app has answered since it took the keyboard, so it isn't busy opening a menu
-        var isAppIdle = false
+        var isAppIdle = isAppIdle
 
         if let start {
             // Let the app finish with the click before asking what's selected
@@ -136,6 +157,7 @@ struct ClickedWindow: Equatable, Sendable {
 protocol NoteSurroundings {
     /// Whether typing lands in the note
     var noteHasKeyboard: Bool { get }
+    /// Does nothing while the note is out of sight
     func giveNoteKeyboard()
     /// The window a click at this point goes to, in AppKit screen coordinates
     func window(at point: NSPoint) -> ClickedWindow?
@@ -164,7 +186,11 @@ struct ScreenSurroundings: NoteSurroundings {
 
     /// The note is a non-activating panel, so it can have the keyboard while the app stays in
     /// front. Activating Loupe as well would close the app's open menus.
-    func giveNoteKeyboard() { note?.makeKeyAndOrderFront(nil) }
+    func giveNoteKeyboard() {
+        // Set aside for another app, the note comes back only when the person does
+        guard let note, note.isVisible else { return }
+        note.makeKeyAndOrderFront(nil)
+    }
 
     func window(at point: NSPoint) -> ClickedWindow? {
         let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)

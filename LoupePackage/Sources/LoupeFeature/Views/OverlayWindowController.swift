@@ -122,7 +122,8 @@ public final class OverlayWindowController: NSWindowController {
 
     /// Tracks whether the annotation popover is currently active (modal state)
     /// When true, hover highlighting and click-to-inspect are blocked,
-    /// and the overlay window ignores mouse events so clicks reach the popover
+    /// and the overlay window ignores mouse events so clicks reach the popover.
+    /// Stays true while the note is set aside for another app, so it keeps what it's about.
     private var isPopoverActive = false {
         didSet {
             guard isPopoverActive != oldValue else { return }
@@ -132,10 +133,16 @@ public final class OverlayWindowController: NSWindowController {
         }
     }
 
-    /// Called when a note's window opens, with the note's id
+    /// A note window is on screen, not set aside while the person uses another app
+    private var isNoteShowing: Bool { isPopoverActive && !popoverController.isSetAside }
+
+    /// Called when a note's window opens or comes back, with the note's id
     public var onNoteOpened: ((UUID) -> Void)?
 
-    /// The note whose window is open, if any
+    /// Called to bring the inspected app to the front
+    public var onReturnToApp: (() -> Void)?
+
+    /// The note whose window is on screen, if any
     public var openNoteID: UUID? { popoverController.openNoteID }
 
     /// Open a note's window from outside the overlay, for example from a notification.
@@ -182,6 +189,15 @@ public final class OverlayWindowController: NSWindowController {
 
     /// Container view that wraps NSHostingView (unflipped, for correct popover positioning)
     private var containerView: NSView?
+
+    // MARK: Coming back to a note
+
+    /// Heading for the half-written note that was set aside while the person used another app
+    private var comingBack: Task<Void, Never>?
+    /// Loupe is bringing the inspected app forward for that note, so it isn't a click that does
+    private var isBringingAppForward = false
+    /// When the mouse was last used on Loupe's toolbar, in seconds since the Mac started
+    private var toolbarUsedAt: TimeInterval = 0
 
     // MARK: Menus and dropdowns
 
@@ -513,6 +529,7 @@ public final class OverlayWindowController: NSWindowController {
                 Task { @MainActor in
                     self?.window?.orderFront(nil)
                     self?.followTarget()
+                    self?.appCameForward()
                 }
             } else if app.processIdentifier == loupePid {
                 // Loupe itself became active - clear highlights but keep overlay window visible
@@ -523,13 +540,16 @@ public final class OverlayWindowController: NSWindowController {
                     // highlighted then is what the click is about
                     guard self?.press == nil else { return }
                     self?.clearHighlight()
+                    self?.loupeCameForward()
                 }
             } else {
                 // Some other app (not target, not Loupe) became active - hide everything
                 Task { @MainActor in
                     self?.clearHighlight()
                     self?.cancelSelecting()
-                    self?.popoverController.dismiss(animated: false)
+                    self?.comingBack?.cancel()
+                    self?.isBringingAppForward = false
+                    self?.popoverController.setAside()
                     self?.window?.orderOut(nil)
                 }
             }
@@ -553,6 +573,69 @@ public final class OverlayWindowController: NSWindowController {
             NSWindow.didBecomeKeyNotification, NSWindow.didResignKeyNotification,
             NSMenu.didBeginTrackingNotification, NSMenu.didEndTrackingNotification
         ].map { local.addObserver(forName: $0, object: nil, queue: .main, using: refresh) }
+    }
+
+    // MARK: Coming back to a note
+
+    /// Loupe hears about a click a few milliseconds after the app it was in has come forward
+    private static let clickDelay: Duration = .milliseconds(50)
+
+    /// The inspected app came to the front, so the half-written note that was set aside comes back.
+    ///
+    /// If a click did this, the app handles it before the note takes the keyboard, and the note
+    /// may cover what was clicked. So hear about the click first, unless it was Loupe that
+    /// brought the app forward.
+    private func appCameForward() {
+        comeBack(after: isBringingAppForward ? .zero : Self.clickDelay) { $0.bringNoteBack() }
+    }
+
+    /// Loupe came to the front. It's usually Loupe that ⌘Tab leads back to, since Loupe was in
+    /// front while the note was being written, so go on to the note.
+    ///
+    /// Not after a click on the toolbar, which may be to copy notes for an agent in the app the
+    /// person is using, or when one of Loupe's own windows opened.
+    private func loupeCameForward() {
+        comeBack(after: Self.clickDelay) { overlay in
+            let clickedToolbar = ProcessInfo.processInfo.systemUptime - overlay.toolbarUsedAt < 1
+            if !clickedToolbar, !overlay.isLoupeBusy { overlay.returnToNote() }
+        }
+    }
+
+    /// Head for the note that was set aside after a moment, unless the person has moved on by then
+    private func comeBack(after delay: Duration, _ action: @escaping @MainActor (OverlayWindowController) -> Void) {
+        comingBack?.cancel()
+        guard popoverController.isSetAside else { return }
+        comingBack = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, self.popoverController.isSetAside else { return }
+            action(self)
+        }
+    }
+
+    /// Take the person back to the note that was set aside
+    private func returnToNote() {
+        if appIsMenuBarOnly {
+            // There's no window to bring forward, so its notes are written with Loupe in front
+            NSApp.activate()
+            bringNoteBack()
+        } else {
+            // The note comes back with the app
+            isBringingAppForward = true
+            onReturnToApp?()
+        }
+    }
+
+    /// Show the note that was set aside again
+    private func bringNoteBack() {
+        isBringingAppForward = false
+        // The pointer may have passed over something on the way back
+        clearHighlight()
+        setHoveredBadge(nil)
+        popoverController.bringBack()
+        applyMouseHandling()
+        updateSelection()
+        // An agent may have asked something on it in the meantime, and that's on screen now
+        if let openNoteID { onNoteOpened?(openNoteID) }
     }
 
     /// Keep the overlay over an open menu or dropdown, else over the app's window. The window's
@@ -793,14 +876,18 @@ public final class OverlayWindowController: NSWindowController {
     /// This bypasses view hierarchy hit-testing issues with transparent overlay windows.
     private func installClickMonitor() {
         clickMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .flagsChanged]
+            matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .flagsChanged]
         ) { [weak self] event in
             guard let self, self.isInspectionActive else { return event }
+            if event.type != .flagsChanged, let window = event.window, self.exclusionWindows.contains(window) {
+                self.toolbarUsedAt = event.timestamp
+            }
             switch event.type {
             case .leftMouseDown: self.mouseDown(at: Self.screenLocation(of: event), adds: Self.isAddKey(event.modifierFlags))
             case .leftMouseDragged: self.mouseDragged(to: Self.screenLocation(of: event))
             case .leftMouseUp: self.mouseUp()
-            default: self.addKeyMayHaveChanged()
+            case .flagsChanged: self.addKeyMayHaveChanged()
+            default: break
             }
             // IMPORTANT: Do NOT consume the click (return nil). On macOS 14+,
             // NSApp.activate() only succeeds when macOS registers recent user
@@ -825,9 +912,9 @@ public final class OverlayWindowController: NSWindowController {
     }
 
     private func handleMouseMoved(_ screenLocation: NSPoint) {
-        // Block hover highlighting while popover is active (modal state), except to show what
-        // ⌘-click would add to the note
-        guard !isPopoverActive || isPicking else { return }
+        // Block hover highlighting while a note is on screen, except to show what ⌘-click would
+        // add to it
+        guard !isNoteShowing || isPicking else { return }
 
         guard let point = updateHover(at: screenLocation) else {
             clearHighlight()
@@ -900,7 +987,7 @@ public final class OverlayWindowController: NSWindowController {
     private func showHighlight(for element: AXElementInfo?) {
         // The pointer may have left the app, a box started, or a note window opened, while it was
         // being read
-        guard !isClosed, isPointerOverApp, box == nil, !isPopoverActive || isPicking else { return }
+        guard !isClosed, isPointerOverApp, box == nil, !isNoteShowing || isPicking else { return }
         inspector.setCurrentElement(element)
         guard let element else {
             overlayState.highlightFrame = nil
@@ -1345,7 +1432,7 @@ public final class OverlayWindowController: NSWindowController {
     /// The hover label's second line: how to make a note here, when a plain click isn't all there is
     private var hoverHint: String? {
         // In a menu a click chooses the item, so say how to add a note instead
-        if menuSurface != nil { return Self.menuNoteHint }
+        if menuSurface != nil { return popoverController.isSetAside ? Self.unfinishedNoteHint : Self.menuNoteHint }
         if isAddKeyDown { return Self.addHint }
         return settings.hasPickedSeveral ? nil : Self.dragHint
     }
@@ -1427,6 +1514,8 @@ public final class OverlayWindowController: NSWindowController {
 
     /// What the hover label says in a menu, where a click would choose the item
     nonisolated static let menuNoteHint = "Press the spacebar to add a note"
+    /// The same, while a half-written note is set aside. That one comes first.
+    nonisolated static let unfinishedNoteHint = "Press the spacebar to finish your note"
     /// How a badge's note opens: by clicking it, or in a menu by pressing the spacebar over it
     nonisolated static let clickToOpenHint = "Click to open."
     nonisolated static let menuOpenHint = "Press the spacebar to open."
@@ -1439,7 +1528,7 @@ public final class OverlayWindowController: NSWindowController {
     /// elements to the note, and the keyboard stays in it.
     private func applyMouseHandling() {
         window?.ignoresMouseEvents = !isInspectionActive || menuSurface != nil || (isPopoverActive && !isPicking)
-        menuNoteKey.setRegistered(isInspectionActive && !isPopoverActive && menuSurface != nil && isPointerOverMenu)
+        menuNoteKey.setRegistered(isInspectionActive && !isNoteShowing && menuSurface != nil && isPointerOverMenu)
         stopKey.setRegistered(Self.holdsEscape(
             isInspecting: isInspectionActive,
             isNoteOpen: isPopoverActive,
@@ -1527,8 +1616,18 @@ public final class OverlayWindowController: NSWindowController {
         followTarget()
         if menuSurface != nil {
             window?.orderFrontRegardless()
+        } else if isAnotherAppInFront {
+            // The menu closed because the person went to another app, or they opened it from
+            // there. Left on screen, the overlay would take clicks meant for that app.
+            window?.orderOut(nil)
         }
         updateMenuBarBadges(redraw: true)
+    }
+
+    /// The person is using an app other than the inspected one or Loupe
+    private var isAnotherAppInFront: Bool {
+        guard let front = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return false }
+        return front != targetApp.id && front != ProcessInfo.processInfo.processIdentifier
     }
 
     /// Show how many notes are inside each of the app's menu bar icons. Only while its menus
@@ -1626,6 +1725,10 @@ public final class OverlayWindowController: NSWindowController {
     /// This is what Space does in a menu, where a click would choose the item. Beeps when
     /// nothing of the inspected app is under the pointer.
     private func captureUnderPointer() {
+        if popoverController.isSetAside {
+            returnToNote()
+            return
+        }
         guard isInspectionActive, !isPopoverActive, window?.isVisible == true else {
             NSSound.beep()
             return
@@ -1670,6 +1773,7 @@ public final class OverlayWindowController: NSWindowController {
         // Remove click monitor before closing
         removeClickMonitor()
         cancelSelecting()
+        comingBack?.cancel()
 
         // Take any open note window down too. Its buttons work through this controller,
         // so left behind (when the inspected app quits or relaunches) it would stay on

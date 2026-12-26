@@ -228,6 +228,114 @@ struct NoteKeyboardTests {
         #expect(mac.takenAt == [150])
     }
 
+    // MARK: Coming back from another app
+
+    @Test func theCursorIsInTheNoteRightAwayAfterSwitchingBack() async {
+        mac.isNoteOnScreen = false
+        await comeBack()
+        #expect(mac.takenAt == [0])
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func anAppThatTakesTheKeyboardAsItComesForwardLosesItAgain() async {
+        mac.isNoteOnScreen = false
+        mac.at(100) { $0.noteHasKeyboard = false }
+        await comeBack()
+        #expect(mac.takenAt == [0, 150])
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func theAppHandlesTheClickThatBroughtThePersonBackFirst() async {
+        mac.isNoteOnScreen = false
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        keyboard.mouseWentUp(mouse(.leftMouseUp))
+        await comeBack()
+        #expect(mac.takenAt == [50])
+        #expect(mac.noteHasKeyboard)
+    }
+
+    @Test func aMenuOpenedByComingBackIsLeftOpen() async {
+        mac.isNoteOnScreen = false
+        mac.isBusyUntil = 400
+        mac.at(430) { $0.isMenuOpen = true }
+        mac.at(2_000) { $0.isMenuOpen = false }
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        keyboard.mouseWentUp(mouse(.leftMouseUp))
+        await comeBack()
+        #expect(mac.takenAt.count == 1)
+        #expect(mac.takenAt[0] > 2_000)
+    }
+
+    @Test func comingBackWithTheButtonStillDownWaitsForItToComeUp() async {
+        mac.isNoteOnScreen = false
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        await comeBack()
+        #expect(keyboard.task == nil)
+        #expect(mac.takenAt.isEmpty)
+        keyboard.mouseWentUp(mouse(.leftMouseUp))
+        await keyboard.task?.value
+        #expect(mac.takenAt == [50])
+    }
+
+    @Test func comingBackByDraggingAcrossTextWaitsForACopy() async {
+        mac.isNoteOnScreen = false
+        mac.selectedText = true
+        mac.at(1_000) { $0.copyCount += 1 }
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        await comeBack()
+        keyboard.mouseWentUp(mouse(.leftMouseUp, at: NSPoint(x: 80, y: 0)))
+        await keyboard.task?.value
+        #expect(mac.takenAt == [mac.copiedAt])
+    }
+
+    /// The app may come forward only after the click is over
+    @Test func theNoteTakesTheKeyboardOnceItIsBack() async {
+        mac.isNoteOnScreen = false
+        mac.at(170) { $0.isNoteOnScreen = true }
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        keyboard.mouseWentUp(mouse(.leftMouseUp))
+        await keyboard.task?.value
+        #expect(mac.takenAt.count == 1)
+        #expect(mac.takenAt[0] >= 170)
+        #expect(mac.noteHasKeyboard)
+    }
+
+    /// ⌘-clicking in a background app doesn't bring it forward
+    @Test func anEarlierClickInTheAppDoesNotCountAsComingBack() async {
+        mac.isNoteOnScreen = false
+        keyboard.mouseWentDown(mouse(.leftMouseDown, holding: .command))
+        keyboard.mouseWentUp(mouse(.leftMouseUp, holding: .command))
+        await keyboard.task?.value
+        #expect(mac.takenAt.isEmpty)
+        let cameBackAt = mac.time
+        await comeBack()
+        #expect(mac.takenAt == [cameBackAt])
+    }
+
+    @Test func aClickInAnotherAppDoesNotKeepTheCursorOutOfTheNote() async {
+        mac.isNoteOnScreen = false
+        mac.clicked?.app = 999
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        await comeBack()
+        #expect(mac.takenAt == [0])
+    }
+
+    @Test func leavingAgainStopsTheNoteFromTakingTheKeyboard() async {
+        mac.isNoteOnScreen = false
+        mac.whenWaitedFor = { [keyboard] in keyboard.stop() }
+        keyboard.mouseWentDown(mouse(.leftMouseDown))
+        keyboard.mouseWentUp(mouse(.leftMouseUp))
+        await comeBack()
+        #expect(mac.takenAt.isEmpty)
+    }
+
+    /// The app is in front again, and the note with it
+    private func comeBack() async {
+        mac.isNoteOnScreen = true
+        keyboard.noteCameBack()
+        await keyboard.task?.value
+    }
+
     // MARK: Starting over
 
     @Test func aNewClickReplacesTheWaitForACopy() async {
@@ -269,6 +377,10 @@ private final class FakeMac: NoteSurroundings {
     static let inspectedApp: pid_t = 100
 
     var noteHasKeyboard = true
+    /// The note is out of sight while the person uses another app
+    var isNoteOnScreen = true {
+        didSet { if !isNoteOnScreen { noteHasKeyboard = false } }
+    }
     var clicked: ClickedWindow? = ClickedWindow(number: 1, app: inspectedApp, frame: CGRect(x: 0, y: 0, width: 400, height: 300))
     var isMenuOpen = false
     var selectedText = false
@@ -278,6 +390,8 @@ private final class FakeMac: NoteSurroundings {
     var dragCount = 0
     /// What happens while the app is asked about its selection
     var whenAsked: () -> Void = {}
+    /// What happens while the note waits for the app to answer
+    var whenWaitedFor: () -> Void = {}
     /// The app wants the keyboard back every time the note takes it
     var keepsTakingKeyboard = false
 
@@ -297,6 +411,7 @@ private final class FakeMac: NoteSurroundings {
     }
 
     func giveNoteKeyboard() {
+        guard isNoteOnScreen else { return }
         takenAt.append(time)
         noteHasKeyboard = !keepsTakingKeyboard
     }
@@ -309,7 +424,10 @@ private final class FakeMac: NoteSurroundings {
         return selectedText
     }
 
-    func waitForAnswer(from app: pid_t) async { pass(until: isBusyUntil) }
+    func waitForAnswer(from app: pid_t) async {
+        whenWaitedFor()
+        pass(until: isBusyUntil)
+    }
     func bringToFront(_ app: pid_t) async {
         broughtToFrontAt.append(time)
         at(time + 30) { $0.noteHasKeyboard = false }

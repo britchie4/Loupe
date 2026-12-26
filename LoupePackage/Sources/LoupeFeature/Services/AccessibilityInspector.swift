@@ -169,7 +169,8 @@ public final class AccessibilityInspector {
     // MARK: - Bringing an App Forward
 
     /// Bring an app to the front, as clicking its Dock icon would. Used only when the person
-    /// opens a note (from its notification), so the element the note points at is visible.
+    /// opens a note (from its notification) or comes back to one they were writing, so the
+    /// element the note points at is visible.
     /// It never clicks or types in the app.
     func bringAppToFront(pid: pid_t) async {
         await AXWork.run {
