@@ -627,8 +627,13 @@ final class AnnotationPopoverController {
     private let inspectedApp: pid_t
     /// The saved note the open window is showing; nil for a new note or when nothing is open
     private var shownNoteID: UUID?
-    /// The open window is for a new note that can still take more elements
-    private(set) var canPickMore = false
+    /// The open window is for a new note that can take more elements
+    private var takesMoreElements = false
+    /// Elements can be added to the note right now
+    var canPickMore: Bool { takesMoreElements && !isSetAside }
+    /// The window is out of sight while the person uses another app, with everything in it kept
+    /// as they left it
+    private(set) var isSetAside = false
     /// Asked about a ⌘-click or ⇧-click that went to another app: whether it was meant for the
     /// note, given where it was on screen
     var takesMissedPick: ((NSPoint) -> Bool)?
@@ -679,7 +684,7 @@ final class AnnotationPopoverController {
                 self?.dismiss()
             })
         }
-        self.canPickMore = canPickMore
+        takesMoreElements = canPickMore
     }
 
     /// Show what the new note is about after elements were added or removed
@@ -727,10 +732,11 @@ final class AnnotationPopoverController {
         shownNoteID = note.id
     }
 
-    /// The saved note whose window is open, if any
-    var openNoteID: UUID? { shownNoteID }
+    /// The saved note whose window is on screen, if any. Not one that's set aside, so a question
+    /// from an agent still sends a notification.
+    var openNoteID: UUID? { isSetAside ? nil : shownNoteID }
 
-    /// Whether a note window is open, and not on its way out
+    /// Whether a note window is open, and not on its way out. One that's set aside still is.
     var isOpen: Bool { panel != nil }
 
     /// Tell the open note window which of its elements Loupe can't find
@@ -776,6 +782,9 @@ final class AnnotationPopoverController {
         // Set the level after isFloatingPanel, which resets it to the plain floating level
         // (below the toolbar, which then drew over the note's buttons)
         panel.level = panelLevel
+        // On every space, like the overlay and the toolbar. A note that was set aside comes back
+        // as the app does, when macOS may still be sliding over to the app's space.
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.becomesKeyOnlyIfNeeded = false  // Always become key when clicked
         panel.hidesOnDeactivate = false  // Stay visible when app loses focus
         return panel
@@ -917,16 +926,14 @@ final class AnnotationPopoverController {
             panel.animator().alphaValue = 1.0
         }
 
-        // Install event monitors
-        installClickOutsideMonitor()
-        installKeyboardMonitor()
+        startWatching()
     }
 
     /// Poll until the panel is key, then assign focus.
     /// On macOS 14+, NSPanel can become key without the app being fully "active"
     /// (NSApp.isActive), so we only gate on panel.isKeyWindow.
     private func awaitActivationAndFocus(attempt: Int = 0) {
-        guard let panel = self.panel else { return }
+        guard let panel = self.panel, !isSetAside else { return }
 
         // NSPanel can accept keyboard focus without full app activation —
         // only require the panel to be key, not NSApp.isActive
@@ -1093,11 +1100,7 @@ final class AnnotationPopoverController {
             height: newSize.height
         )
         if let screen = panel.screen ?? NSScreen.screen(containing: current) ?? NSScreen.primaryScreen {
-            let visible = screen.visibleFrame
-            if frame.minY < visible.minY { frame.origin.y = visible.minY }
-            if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
-            if frame.maxX > visible.maxX { frame.origin.x = visible.maxX - frame.width }
-            if frame.minX < visible.minX { frame.origin.x = visible.minX }
+            frame = Self.moved(frame, onto: screen.visibleFrame)
         }
         panel.setFrame(frame, display: true)
         // The panel is transparent around the glass, so its shadow is traced from what's drawn.
@@ -1107,6 +1110,64 @@ final class AnnotationPopoverController {
         DispatchQueue.main.asyncAfter(deadline: .now() + AnnotationPopover.resizeAnimationDuration + 0.05) { [weak panel] in
             panel?.invalidateShadow()
         }
+    }
+
+    /// Move a window just far enough that all of it shows. The top left wins if it doesn't fit.
+    nonisolated static func moved(_ frame: NSRect, onto visible: NSRect) -> NSRect {
+        var frame = frame
+        if frame.minY < visible.minY { frame.origin.y = visible.minY }
+        if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
+        if frame.maxX > visible.maxX { frame.origin.x = visible.maxX - frame.width }
+        if frame.minX < visible.minX { frame.origin.x = visible.minX }
+        return frame
+    }
+
+    // MARK: Using another app
+
+    /// Make way for another app. A note with something unsaved in it goes out of sight until
+    /// `bringBack()`. Any other closes, since there's nothing to lose.
+    func setAside() {
+        guard let panel, windowState?.hasUnsavedInput == true else {
+            dismiss(animated: false)
+            return
+        }
+        isSetAside = true
+        // Escape isn't the note's until it's back. Clicks are still watched, since one in the
+        // inspected app may be what brings it back.
+        removeKeyboardMonitor()
+        stopWiggling()
+        keyboard?.stop()
+        panel.orderOut(nil)
+    }
+
+    /// Show the note that was set aside again, where it was, with the cursor where the person
+    /// left it. Call this once Loupe has heard about a click that brought them back.
+    func bringBack() {
+        guard isSetAside, let panel else { return }
+        isSetAside = false
+        // The display it was on may be gone
+        if let screen = NSScreen.screen(containing: panel.frame) ?? NSScreen.primaryScreen {
+            panel.setFrame(Self.moved(panel.frame, onto: screen.visibleFrame), display: false)
+        }
+        installKeyboardMonitor()
+        panel.orderFrontRegardless()
+        keyboard?.noteCameBack()
+    }
+
+    // MARK: Clicks and keys
+
+    /// Watch for clicks outside the note, and for Escape
+    private func startWatching() {
+        installClickOutsideMonitor()
+        installKeyboardMonitor()
+    }
+
+    private func stopWatching() {
+        removeClickOutsideMonitor()
+        removeKeyboardMonitor()
+        keyboard?.stop()
+        keyboard = nil
+        stopWiggling()
     }
 
     /// Install event monitor to show wiggle animation when clicking outside the panel (modal behavior)
@@ -1121,6 +1182,10 @@ final class AnnotationPopoverController {
 
             if event.type == .leftMouseUp || event.type == .rightMouseUp {
                 keyboard.mouseWentUp(event)
+                return
+            }
+            guard !self.isSetAside else {
+                keyboard.mouseWentDown(event)
                 return
             }
 
@@ -1161,7 +1226,7 @@ final class AnnotationPopoverController {
         guard let panel else { return }
         Task { [weak self, weak panel] in
             for _ in 0..<10 {
-                guard let panel, self?.panel === panel else { return }
+                guard let self, let panel, self.panel === panel, !self.isSetAside else { return }
                 if !panel.isKeyWindow { panel.makeKeyAndOrderFront(nil) }
                 try? await Task.sleep(for: .milliseconds(50))
             }
@@ -1223,19 +1288,24 @@ final class AnnotationPopoverController {
         }
     }
 
+    /// End a shake early, with the window back where it rests
+    private func stopWiggling() {
+        wiggleTask?.cancel()
+        if let restingX, let panel {
+            panel.setFrameOrigin(NSPoint(x: restingX, y: panel.frame.origin.y))
+        }
+        restingX = nil
+    }
+
     /// Dismiss the current panel if shown
     /// - Parameter animated: Whether to animate the dismissal. Use `false` when replacing with a new popover.
     func dismiss(animated: Bool = true) {
-        removeClickOutsideMonitor()
-        removeKeyboardMonitor()
-        keyboard?.stop()
-        keyboard = nil
-        wiggleTask?.cancel()
-        restingX = nil
+        stopWatching()
         windowState?.onSizeChange = nil
         windowState = nil
         shownNoteID = nil
-        canPickMore = false
+        takesMoreElements = false
+        isSetAside = false
 
         guard let panel = panel else {
             onDismissCallback?()

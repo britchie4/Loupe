@@ -168,6 +168,10 @@ public final class AppCoordinator {
             self?.questionNotifier?.clearNotifications(forNote: id)
         }
 
+        controller.onReturnToApp = { [weak self] in
+            Task { await self?.bringToFront(app) }
+        }
+
         controller.isInspectionActive = true
         controller.showWindow(nil)
         overlayController = controller

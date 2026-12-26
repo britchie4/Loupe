@@ -6,6 +6,35 @@
         <description>Updates for Loupe</description>
         <language>en</language>
         <item>
+            <title>Loupe 2.4.0</title>
+            <pubDate>Sat, 26 Dec 2026 03:25:22 +0000</pubDate>
+            <sparkle:version>13</sparkle:version>
+            <sparkle:shortVersionString>2.4.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <p>Loupe 2.4 lets you put several things in one note, and keeps a half-written note when you switch to another app.</p>
+                <h3>New</h3>
+                <ul>
+                    <li><b>One note for several things.</b> Drag a box across the app you're inspecting, and everything that lights up goes into one note. A request like "make these three match" used to take three notes. Boxes don't work inside menus.</li>
+                    <li><b>Add or remove things while you write.</b> Hold ⌘ and click something to add it or take it out. To add several more, hold ⌘ and drag another box. Once you've added the note, you can't change which things it's about yet.</li>
+                    <li><b>See what a note is about.</b> Point at a note's number and Loupe draws a box around everything in it.</li>
+                </ul>
+                <h3>Changed</h3>
+                <ul>
+                    <li>A note's number now sits on the corner of the button or label, clear of the words.</li>
+                </ul>
+                <h3>Fixed</h3>
+                <ul>
+                    <li><b>A half-written note is still there when you come back from another app.</b> Before, switching apps closed the note and you lost what you'd typed. Now it goes out of sight while you're away, then comes back with your words and cursor where you left them. It's still lost if you stop inspecting or the app you're inspecting quits.</li>
+                    <li>Loupe no longer stays over the app's window, catching your clicks, after you leave the app with a menu open.</li>
+                </ul>
+            ]]></description>
+            <enclosure url="https://github.com/britchie4/Loupe/releases/download/v2.4.0/Loupe-v2.4.0.dmg"
+                       type="application/octet-stream"
+                       sparkle:edSignature="vDQuu0KSHryLq++Vs0XIozD0F8mYV5Aq9WDC4toSiV1oPi80xKxgl1cq/fJLxTpG2vsiULXWg5Vp5S3IzukZBQ=="
+                       length="4986255" />
+        </item>
+        <item>
             <title>Loupe 2.3.1</title>
             <pubDate>Fri, 25 Dec 2026 20:05:38 +0000</pubDate>
             <sparkle:version>12</sparkle:version>

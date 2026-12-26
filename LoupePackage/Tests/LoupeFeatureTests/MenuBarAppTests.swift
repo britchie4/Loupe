@@ -196,7 +196,10 @@ struct MenuBarAppTests {
         #expect(ShortcutSettingsSection.explanation.contains("⌃⌘L works from any app"))
         #expect(ShortcutSettingsSection.explanation.contains("press the spacebar"))
         // Copy people read never uses em dashes
-        for text in [ShortcutSettingsSection.explanation, OverlayWindowController.menuNoteHint, OverlayWindowController.menuOpenHint] {
+        for text in [
+            ShortcutSettingsSection.explanation, OverlayWindowController.menuNoteHint,
+            OverlayWindowController.unfinishedNoteHint, OverlayWindowController.menuOpenHint
+        ] {
             #expect(!text.contains("\u{2014}"))
         }
     }

@@ -26,6 +26,8 @@ Loupe is a free Mac app I built for working with coding agents. You point at a b
 2. **Leave a note.** Click the thing you want changed and write the change in your own words. In a menu or a menu bar app's dropdown, point at the item and press the spacebar instead, since a click there would choose it. The note gets a numbered badge so you can see where it is. The badge stays with that button or label, even after your agent moves it.
 3. **Hand it off.** Tell your agent "Check my Loupe notes". It reads them, asks you on the note if something isn't clear, makes the change in your code, and turns the badge green.
 
+**One note for several things.** Drag a box across the app, and everything that lights up goes into one note. You can ask for something like "make these three match", and your agent knows which three you mean. While you're writing, hold ⌘ and click something to add it or take it out.
+
 If you haven't connected an agent, click **Copy** in Loupe's toolbar and paste your notes into whichever coding agent you use.
 
 ## Agent Link
@@ -107,11 +109,11 @@ These are the tools Loupe gives a connected agent.
 | Tool | What it does |
 |---|---|
 | `get_status` | Checks that Loupe is running, which app you selected, and how many notes are open. |
-| `list_notes` | Lists your notes for the selected app: what you asked for, which control, where it is now, and patterns for finding it in code. |
-| `get_note` | Gets one note with everything Loupe recorded about its control. |
+| `list_notes` | Lists your notes for the selected app: what you asked for, which controls, where they are now, and patterns for finding them in code. |
+| `get_note` | Gets one note with everything Loupe recorded about its controls. |
 | `reply_to_note` | Adds a message to a note, usually a question for you. |
 | `update_note` | Marks a note seen, done or dismissed, with a message about what changed. |
-| `inspect_element` | Finds a note's control where it is now, even if it moved, and reads it. Read-only. |
+| `inspect_element` | Finds a note's controls where they are now, even if they moved, and reads them. Read-only. |
 | `find_elements` | Searches the selected app's interface for controls by name or kind. Read-only. |
 | `edit_practice_app` | Changes the practice app inside Loupe's own setup. It does nothing outside the practice. |
 

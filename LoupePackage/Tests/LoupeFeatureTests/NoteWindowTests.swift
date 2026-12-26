@@ -1,5 +1,5 @@
 import Testing
-import Foundation
+import AppKit
 import ApplicationServices
 @testable import LoupeFeature
 
@@ -78,6 +78,28 @@ struct NoteWindowTests {
         #expect(!ElementKind.isReadableIdentifier("6F9619FF-8B86-D011-B42D-00C04FC964FF"))
         #expect(ElementKind.visibleText(title: nil, value: "", identifier: "_NS:8") == nil)
         #expect(ElementKind.visibleText(title: nil, value: "", identifier: "First Text View") == "First Text View")
+    }
+
+    // MARK: Coming back from another app
+
+    @Test func aNoteThatComesBackIsWhereItWasIfThatStillShows() {
+        let screen = NSRect(x: 0, y: 0, width: 1470, height: 923)
+        let note = NSRect(x: 900, y: 300, width: 340, height: 220)
+        #expect(AnnotationPopoverController.moved(note, onto: screen) == note)
+    }
+
+    @Test func aNoteFromADisplayThatIsGoneComesBackOnTheOneThatIsLeft() {
+        let screen = NSRect(x: 0, y: 0, width: 1470, height: 923)
+        let onTheRight = NSRect(x: 2_600, y: 1_100, width: 340, height: 220)
+        #expect(AnnotationPopoverController.moved(onTheRight, onto: screen) == NSRect(x: 1_130, y: 703, width: 340, height: 220))
+        let onTheLeft = NSRect(x: -1_800, y: -400, width: 340, height: 220)
+        #expect(AnnotationPopoverController.moved(onTheLeft, onto: screen) == NSRect(x: 0, y: 0, width: 340, height: 220))
+    }
+
+    @Test func aNoteThatIsOutOfSightStaysThereUntilThePersonComesBack() {
+        let note = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 220), styleMask: .nonactivatingPanel, backing: .buffered, defer: true)
+        ScreenSurroundings(note: note).giveNoteKeyboard()
+        #expect(!note.isVisible)
     }
 
     // MARK: Status label
