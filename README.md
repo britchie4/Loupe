@@ -26,7 +26,7 @@ Loupe is a free Mac app I built for working with coding agents. You point at a b
 2. **Leave a note.** Click the thing you want changed and write the change in your own words. In a menu or a menu bar app's dropdown, point at the item and press the spacebar instead, since a click there would choose it. The note gets a numbered badge so you can see where it is. The badge stays with that button or label, even after your agent moves it.
 3. **Hand it off.** Tell your agent "Check my Loupe notes". It reads them, asks you on the note if something isn't clear, makes the change in your code, and turns the badge green.
 
-**Several things at once.** Drag a box across the app and everything that lights up goes into one note. You can ask for something like "make these three match" once, and your agent knows which three you mean. While you're writing, hold ⌘ and click something to add it or take it out.
+**One note for several things.** Drag a box across the app, and everything that lights up goes into one note. You can ask for something like "make these three match", and your agent knows which three you mean. While you're writing, hold ⌘ and click something to add it or take it out.
 
 If you haven't connected an agent, click **Copy** in Loupe's toolbar and paste your notes into whichever coding agent you use.
 
