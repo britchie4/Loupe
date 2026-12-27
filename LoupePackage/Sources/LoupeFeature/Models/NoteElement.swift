@@ -21,9 +21,9 @@ public struct NoteElement: Identifiable, Equatable, Codable, Sendable {
     /// The words inside a list row or cell, which rarely has a name of its own
     public let textInside: [String]?
     /// In AX coordinates (top-left origin)
-    public let frame: CGRect
+    public internal(set) var frame: CGRect
     /// Frame of the containing window, so the element's mark can follow the window
-    public let windowFrame: CGRect?
+    public internal(set) var windowFrame: CGRect?
     public let hierarchyPath: [HierarchyNode]
     public let siblings: [SiblingInfo]
     public let allAttributes: [String: String]?

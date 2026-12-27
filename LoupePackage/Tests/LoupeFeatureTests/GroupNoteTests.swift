@@ -373,6 +373,37 @@ struct GroupBadgeTests {
         #expect(edge(screen) == .maxX)
     }
 
+    @Test func theWindowNeverCoversTheNumber() {
+        // A button, a line of text, a small icon and three buttons side by side. On screen, up is up.
+        func onScreen(_ frame: CGRect) -> CGRect { CGRect(x: frame.minX, y: 600 - frame.maxY, width: frame.width, height: frame.height) }
+        let button = CGRect(x: 300, y: 200, width: 90, height: 28)
+        let text = CGRect(x: 300, y: 200, width: 140, height: 16)
+        let icon = CGRect(x: 300, y: 200, width: 12, height: 12)
+        for elements in [[button], [text], [icon], [button, button.offsetBy(dx: 100, dy: 0), text.offsetBy(dx: 200, dy: 4)]] {
+            let area = onScreen(elements.reduce(CGRect.null) { $0.union($1) })
+            let number = onScreen(OverlayWindowController.numberFrame(at: number(on: elements)))
+            // Everything on the window's side of what it's put beside, since it can be any size
+            let far: CGFloat = 5_000
+            for (edge, window) in [
+                (NSRectEdge.maxX, { (beside: CGRect) in CGRect(x: beside.maxX, y: -far, width: far, height: 2 * far) }),
+                (.minX, { CGRect(x: $0.minX - far, y: -far, width: far, height: 2 * far) }),
+                (.minY, { CGRect(x: -far, y: $0.maxY, width: 2 * far, height: far) }),
+                (.maxY, { CGRect(x: -far, y: $0.minY - far, width: 2 * far, height: far) }),
+            ] {
+                let beside = OverlayWindowController.extended(area, past: number, on: edge)
+                #expect(!window(beside).intersects(number))
+                #expect(!window(beside).intersects(area))
+                // Still centered on what the note is about
+                let isAboveOrBelow = edge == .minY || edge == .maxY
+                #expect(isAboveOrBelow ? beside.midX == area.midX : beside.midY == area.midY)
+            }
+        }
+        // A list row has its number inside, up to the ring around it, so there the window stays close
+        let row = CGRect(x: 100, y: 200, width: 500, height: 40)
+        let inside = OverlayWindowController.numberFrame(at: number(on: [row], stacked: true))
+        #expect(OverlayWindowController.extended(row, past: inside, on: .maxX).maxX <= row.maxX + 1)
+    }
+
     @Test func theTooltipSaysHowManyAreMissing() {
         #expect(OverlayWindowController.missingNotice(missing: 0, of: 3) == nil)
         #expect(OverlayWindowController.missingNotice(missing: 1, of: 1) == "Can't find this element on screen right now")

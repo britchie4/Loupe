@@ -46,6 +46,13 @@ public final class NoteLocator {
     /// note's id. Elements Loupe hasn't checked yet are absent.
     public private(set) var locations: [UUID: NoteElementLocation] = [:]
 
+    /// What a half-written new note is about, when that has to be found again. It isn't in the
+    /// store yet, but Loupe follows it like the rest.
+    var draftElements: [NoteElement] = []
+    /// The elements Loupe has looked for since it started following this app. Where the others
+    /// were seen is from before that.
+    private(set) var checkedIDs: Set<UUID> = []
+
     private let store: AnnotationStore
     private var appElement: AXUIElement?
     private var timer: Timer?
@@ -77,6 +84,7 @@ public final class NoteLocator {
         generation += 1
         appElement = Self.makeAppElement(pid: app.id)
         misses = [:]
+        checkedIDs = []
         lastWindowSearch = .distantPast
         let timer = Timer(timeInterval: Self.checkInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.check() }
@@ -113,12 +121,18 @@ public final class NoteLocator {
 
     /// Look for a note's elements right away, searching every window for any that aren't where
     /// they were. For agent tools that need their current spots, which are then in `locations`.
-    func locateNow(_ note: Annotation, in app: TargetApp) async {
-        let targets = note.elements.filter(Self.isTrackable).map(target(for:))
+    func locateNow(_ note: Annotation, in app: TargetApp) async { await locateNow(note.elements, in: app) }
+
+    /// - Parameter needsWindow: Without a window to look in, the elements count as missing.
+    ///   Otherwise they're left as they were.
+    func locateNow(_ elements: [NoteElement], in app: TargetApp, needsWindow: Bool = false) async {
+        let targets = elements.filter(Self.isTrackable).map(target(for:))
         guard !targets.isEmpty else { return }
         let element = UncheckedElement(element: Self.makeAppElement(pid: app.id))
-        let result = await AXWork.run(on: AXWork.search) {
-            ElementSearch.locate(targets, in: element.element, searchWindows: true)
+        let result = await AXWork.run(on: AXWork.search) { () -> ElementSearchResult? in
+            if let result = ElementSearch.locate(targets, in: element.element, searchWindows: true) { return result }
+            guard needsWindow, ElementSearch.hasNoWindow(element.element) else { return nil }
+            return ElementSearchResult(notFound: Set(targets.map(\.id)))
         }
         if let result { apply(result, missingAfter: 1) }
     }
@@ -136,11 +150,14 @@ public final class NoteLocator {
 
     // MARK: Checking
 
+    /// Every element of the app's notes, and of the one being written if it has to be found again
+    private var followed: [NoteElement] { store.annotations.flatMap(\.elements) + draftElements }
+
     private func check() {
         guard !isChecking, let appElement else { return }
-        let elementIDs = store.elementIDs
+        let elementIDs = store.elementIDs.union(draftElements.map(\.id))
         locations = locations.filter { elementIDs.contains($0.key) }
-        let targets = store.annotations.flatMap(\.elements).filter(Self.isTrackable).map(target(for:))
+        let targets = followed.filter(Self.isTrackable).map(target(for:))
         guard !targets.isEmpty else { return }
 
         let searchWindows = Date().timeIntervalSince(lastWindowSearch) >= Self.windowSearchInterval
@@ -164,10 +181,11 @@ public final class NoteLocator {
     /// Record what a search found
     /// - Parameter threshold: Empty searches in a row before an element counts as missing
     func apply(_ result: ElementSearchResult, missingAfter threshold: Int) {
-        let elements = Dictionary(store.annotations.flatMap(\.elements).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let elements = Dictionary(followed.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for (id, frame) in result.found where elements[id] != nil {
             locations[id] = NoteElementLocation(frame: frame, windowOrigin: result.windowOrigin)
             misses[id] = 0
+            checkedIDs.insert(id)
         }
         for id in result.notFound {
             guard let element = elements[id] else { continue }
@@ -177,6 +195,7 @@ public final class NoteLocator {
             var location = locations[id] ?? NoteElementLocation(element: element)
             location.isMissing = true
             locations[id] = location
+            checkedIDs.insert(id)
         }
     }
 
@@ -236,6 +255,12 @@ enum ElementSearch {
         let result = locate(targets, in: app, searchWindows: searchWindows, reader: reader)
         // An app that went quiet didn't lose its elements
         return reader.stop == nil ? result : nil
+    }
+
+    /// Whether the app says it has no windows, or all of them are in the Dock
+    static func hasNoWindow(_ app: AXUIElement) -> Bool {
+        let reader = AXReader()
+        return reader.windows(of: app).isEmpty && reader.stop == nil
     }
 
     private static func locate(

@@ -18,12 +18,25 @@ final class NoteKeyboard {
     /// Moving further than this with the button down is a drag, not a shaky click
     static let dragDistance: CGFloat = 4
 
-    private let inspectedApp: pid_t
+    /// Changes when the app is started again
+    private var inspectedApp: pid_t
     private let surroundings: any NoteSurroundings
     /// The click in progress: where the button went down, in which window, and the drag count then
     private var press: (point: NSPoint, window: ClickedWindow, drags: Int)?
     /// Getting the keyboard back after the last click, until that's done
     private(set) var task: Task<Void, Never>?
+    /// Holding on to the keyboard while the app starts up, until it has settled
+    private(set) var opening: Task<Void, Never>?
+    /// The app has a window on screen by now
+    private var hasAppOpened = false
+    /// The app quit, and Loupe is taking its place in front
+    private var isReplacingApp = false
+
+    /// How often to look while the app starts up, how long to keep looking once it has a window,
+    /// and how long to wait for one
+    static let openingPause: Duration = .milliseconds(50)
+    static let openingTail: Duration = .seconds(2)
+    static let openingLimit: Duration = .seconds(30)
 
     init(inspectedApp: pid_t, surroundings: any NoteSurroundings) {
         self.inspectedApp = inspectedApp
@@ -38,6 +51,7 @@ final class NoteKeyboard {
         guard let window = surroundings.window(at: point), window.app == inspectedApp else { return }
         // Leave the app alone while the button is down
         stop()
+        stopHoldingOn()
         press = (point, window, surroundings.dragCount)
     }
 
@@ -65,11 +79,97 @@ final class NoteKeyboard {
         start { try await $0.takeBack(isAppIdle: true) }
     }
 
-    /// The note is closing, or making way for another app
+    /// The app quit with the note open, and macOS is bringing the next one forward. The person may
+    /// be in the middle of a word, so Loupe takes the app's place in front, with the note.
+    func appDidQuit() {
+        takeAppsPlace()
+        start { note in
+            for _ in 0..<20 {
+                try await note.surroundings.pause(for: .milliseconds(50))
+                if note.surroundings.isLoupeInFront, note.surroundings.noteHasKeyboard { break }
+                note.takeAppsPlace()
+            }
+            note.isReplacingApp = false
+        }
+        isReplacingApp = true
+    }
+
+    /// Whether an app that comes to the front now does so because the inspected app quit. macOS can
+    /// bring a few forward before it settles. A click is the person going there.
+    var isTakingAppsPlace: Bool { isReplacingApp && !surroundings.isMouseDown }
+
+    private func takeAppsPlace() {
+        surroundings.bringLoupeToFront()
+        surroundings.giveNoteKeyboard()
+    }
+
+    /// The app was started again with the note open, which happens each time an agent rebuilds it.
+    /// An app takes the keyboard as it comes to the front, and may again as its windows open, and
+    /// the person may be in the middle of a word. So the note takes it right back until the app
+    /// has settled. While Loupe or another app is in front, the keyboard isn't the app's to take.
+    /// - Parameters:
+    ///   - app: Its process ID this time
+    ///   - cameForward: It came to the front just now, which macOS may not say yet when asked
+    func appIsOpening(as app: pid_t, cameForward: Bool = false) {
+        if cameForward {
+            // Its place in front is its own again
+            if isReplacingApp { stop() }
+            surroundings.giveNoteKeyboard()
+        }
+        guard opening == nil || app != inspectedApp else { return }
+        inspectedApp = app
+        hasAppOpened = false
+        opening?.cancel()
+        opening = Task { [weak self] in
+            var waited: Duration = .zero
+            var settled: Duration = .zero
+            while waited < Self.openingLimit, settled < Self.openingTail {
+                guard let self, !Task.isCancelled else { return }
+                self.takeFromOpeningApp()
+                if !self.hasAppOpened { self.hasAppOpened = self.surroundings.hasWindow(self.inspectedApp) }
+                if self.hasAppOpened { settled += Self.openingPause }
+                waited += Self.openingPause
+                try? await self.surroundings.pause(for: Self.openingPause)
+            }
+            if !Task.isCancelled { self?.opening = nil }
+        }
+    }
+
+    private func takeFromOpeningApp() {
+        guard surroundings.isInFront(inspectedApp), !surroundings.noteHasKeyboard else { return }
+        // Looking takes long enough for a letter to go astray, and an app has a window before
+        // anyone can open a menu in it
+        if hasAppOpened, surroundings.isMenuOpen(in: inspectedApp) { return }
+        surroundings.giveNoteKeyboard()
+    }
+
+    /// Typing goes to another window now. If that's because the app quit or is starting up, rather
+    /// than something the person did, the note takes it right back.
+    func noteLostKeyboard() {
+        guard !surroundings.isMouseDown else { return }
+        if isReplacingApp {
+            surroundings.giveNoteKeyboard()
+        } else if opening != nil {
+            takeFromOpeningApp()
+        }
+    }
+
+    /// The note is making way for another app
     func stop() {
         press = nil
         task?.cancel()
         task = nil
+        isReplacingApp = false
+    }
+
+    private func stopHoldingOn() {
+        opening?.cancel()
+        opening = nil
+    }
+
+    func noteIsClosing() {
+        stop()
+        stopHoldingOn()
     }
 
     private func start(_ work: @escaping @MainActor (NoteKeyboard) async throws -> Void) {
@@ -157,6 +257,8 @@ struct ClickedWindow: Equatable, Sendable {
 protocol NoteSurroundings {
     /// Whether typing lands in the note
     var noteHasKeyboard: Bool { get }
+    /// Whether a mouse button is down right now, wherever the pointer is
+    var isMouseDown: Bool { get }
     /// Does nothing while the note is out of sight
     func giveNoteKeyboard()
     /// The window a click at this point goes to, in AppKit screen coordinates
@@ -165,9 +267,14 @@ protocol NoteSurroundings {
     func frame(of window: ClickedWindow) -> CGRect?
     /// Whether the app has a menu on screen
     func isMenuOpen(in app: pid_t) -> Bool
+    func isInFront(_ app: pid_t) -> Bool
+    /// Whether the app has a window on screen
+    func hasWindow(_ app: pid_t) -> Bool
     /// Wait until the app isn't too busy to answer, or a second or so passes
     func waitForAnswer(from app: pid_t) async
     func bringToFront(_ app: pid_t) async
+    var isLoupeInFront: Bool { get }
+    func bringLoupeToFront()
     /// Whether a drag or double-click that started at this point left text selected in the app
     func isTextSelected(in app: pid_t, clickedAt point: NSPoint) async -> Bool
     /// Goes up each time something is copied, in any app
@@ -183,6 +290,8 @@ struct ScreenSurroundings: NoteSurroundings {
     weak var note: NSPanel?
 
     var noteHasKeyboard: Bool { note?.isKeyWindow ?? false }
+
+    var isMouseDown: Bool { NSEvent.pressedMouseButtons != 0 }
 
     /// The note is a non-activating panel, so it can have the keyboard while the app stays in
     /// front. Activating Loupe as well would close the app's open menus.
@@ -208,6 +317,14 @@ struct ScreenSurroundings: NoteSurroundings {
         MenuSurfaceFinder.onScreenWindows(of: app).contains { $0.layer == NSWindow.Level.popUpMenu.rawValue }
     }
 
+    func isInFront(_ app: pid_t) -> Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == app
+    }
+
+    func hasWindow(_ app: pid_t) -> Bool {
+        MenuSurfaceFinder.onScreenWindows(of: app).contains { $0.layer == NSWindow.Level.normal.rawValue }
+    }
+
     func waitForAnswer(from app: pid_t) async {
         await AXWork.run {
             _ = AXReader(timeLimit: .seconds(1)).element(AXUIElementCreateApplication(app), kAXFocusedUIElementAttribute)
@@ -218,6 +335,16 @@ struct ScreenSurroundings: NoteSurroundings {
         await AXWork.run {
             _ = AXUIElementSetAttributeValue(AXUIElementCreateApplication(app), kAXFrontmostAttribute as CFString, kCFBooleanTrue)
         }
+    }
+
+    var isLoupeInFront: Bool { isInFront(ProcessInfo.processInfo.processIdentifier) }
+
+    /// macOS declines the plain `activate()` unless the person just clicked something of Loupe's.
+    /// Asking through the Accessibility API, as for another app, can freeze Loupe for a second when
+    /// an app has just quit: the request holds a lock that the main thread needs to clean up after
+    /// that app, and waits for the main thread.
+    func bringLoupeToFront() {
+        NSApp.activate(ignoringOtherApps: true)
     }
 
     func isTextSelected(in app: pid_t, clickedAt point: NSPoint) async -> Bool {
@@ -251,7 +378,11 @@ struct ScreenSurroundings: NoteSurroundings {
     var copyCount: Int { NSPasteboard.general.changeCount }
     var dragCount: Int { NSPasteboard(name: .drag).changeCount }
 
-    func pause(for duration: Duration) async throws { try await Task.sleep(for: duration) }
+    func pause(for duration: Duration) async throws {
+        try await Task.sleep(for: duration)
+        // It can be called off just as it ends
+        try Task.checkCancellation()
+    }
 
     private static func info(ofWindow number: Int) -> [String: Any]? {
         (CGWindowListCopyWindowInfo(.optionIncludingWindow, CGWindowID(number)) as? [[String: Any]])?.first

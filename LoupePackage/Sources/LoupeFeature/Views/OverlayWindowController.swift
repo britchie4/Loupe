@@ -52,7 +52,8 @@ class OverlayState {
 public final class OverlayWindowController: NSWindowController {
 
     private let inspector: AccessibilityInspector
-    private let targetApp: TargetApp
+    /// The app being inspected. It's replaced when the app is restarted while a note is half-written.
+    private var targetApp: TargetApp
     private let settings: LoupeSettings
     /// Finds where notes' elements are now, so badges follow elements that moved
     private let noteLocator: NoteLocator?
@@ -146,21 +147,30 @@ public final class OverlayWindowController: NSWindowController {
     public var openNoteID: UUID? { popoverController.openNoteID }
 
     /// Open a note's window from outside the overlay, for example from a notification.
-    /// Does nothing while another note window is open.
+    /// A half-written note goes first, and this one opens as soon as that's added or cancelled.
     public func showNote(id: UUID) {
         Task { [weak self] in
             guard let self else { return }
-            // Place the overlay first, so the note opens where its element is now
-            if self.menuSurface == nil, !self.appIsMenuBarOnly {
-                self.didReadWindowFrame(await self.inspector.readTargetWindowFrame())
-            }
-            // As inspecting starts, the menu bar icons haven't been read yet
-            if self.menuBarIcons.isEmpty, let note = self.annotationStore.note(id: id), self.isInDropdown(note),
-               let app = self.inspector.quickTargetAppElement.map(UncheckedElement.init) {
-                self.menuBarIcons = await AXWork.run { MenuBarNoteGrouping.icons(of: app.element) }
-            }
+            await self.readPlaces(forNote: id)
             guard !self.isClosed else { return }
-            self.openNote(id: id)
+            if self.hasUnfinishedNote, self.popoverController.shownNoteID != id {
+                self.nextNoteID = id
+            } else {
+                self.openNote(id: id)
+            }
+        }
+    }
+
+    /// Place the overlay, so a note opens where its element is now
+    /// - Parameter id: The note, or nil for a new one
+    private func readPlaces(forNote id: UUID?) async {
+        if menuSurface == nil, !appIsMenuBarOnly {
+            didReadWindowFrame(await inspector.readTargetWindowFrame())
+        }
+        // As inspecting starts, the menu bar icons haven't been read yet
+        if menuBarIcons.isEmpty, let note = id.flatMap(annotationStore.note(id:)), isInDropdown(note),
+           let app = inspector.quickTargetAppElement.map(UncheckedElement.init) {
+            menuBarIcons = await AXWork.run { MenuBarNoteGrouping.icons(of: app.element) }
         }
     }
 
@@ -198,6 +208,28 @@ public final class OverlayWindowController: NSWindowController {
     private var isBringingAppForward = false
     /// When the mouse was last used on Loupe's toolbar, in seconds since the Mac started
     private var toolbarUsedAt: TimeInterval = 0
+
+    // MARK: Keeping a half-written note
+
+    /// Where each app's half-written note is kept, so it's still there after inspecting stops
+    var drafts: NoteDraftStore?
+    /// Called when the person is done with the open note: it was added, cancelled or closed
+    var onNoteClosed: (() -> Void)?
+    /// The inspected app has quit, and the half-written note is waiting for it to come back
+    private var isAppGone = false
+    /// The app that came to the front last, by its process ID
+    private var frontApp = NSWorkspace.shared.frontmostApplication?.processIdentifier
+    /// Looking for what a reopened note is about, before showing it
+    private var finding: Task<Void, Never>?
+    /// The open note was reopened, or its app was restarted. Loupe then looks for what it's about,
+    /// and puts the note beside whatever turns up.
+    private var findsNoteElements = false
+    /// What hasn't turned up yet
+    private var lostElementIDs: Set<UUID> = []
+    /// What the open note was last put beside (AX coordinates)
+    private var noteArea: CGRect?
+    /// The note to open after the half-written one
+    private var nextNoteID: UUID?
 
     // MARK: Menus and dropdowns
 
@@ -286,6 +318,9 @@ public final class OverlayWindowController: NSWindowController {
         }
         popoverController.takesMissedPick = { [weak self] location in
             self?.pickMissedClick(at: location) ?? false
+        }
+        popoverController.onTextChange = { [weak self] in
+            self?.keepDraft()
         }
         window.isNoteOpen = { [weak self] in
             self?.popoverController.isOpen ?? false
@@ -504,12 +539,7 @@ public final class OverlayWindowController: NSWindowController {
     }
 
     private func setupWorkspaceObservers() {
-        let workspace = NSWorkspace.shared
-        let center = workspace.notificationCenter
-        let targetPid = targetApp.id
-
-        // Get Loupe's own process identifier to ignore self-activation
-        let loupePid = ProcessInfo.processInfo.processIdentifier
+        let center = NSWorkspace.shared.notificationCenter
 
         // Monitor when any app becomes active to show/hide overlay appropriately
         let activateObserver = center.addObserver(
@@ -520,39 +550,12 @@ public final class OverlayWindowController: NSWindowController {
             guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
                 return
             }
-
-            // Escape belongs to Loupe only while the inspected app or Loupe is in front
-            Task { @MainActor in self?.applyMouseHandling() }
-
-            if app.processIdentifier == targetPid {
-                // Target app became active - show overlay
-                Task { @MainActor in
-                    self?.window?.orderFront(nil)
-                    self?.followTarget()
-                    self?.appCameForward()
-                }
-            } else if app.processIdentifier == loupePid {
-                // Loupe itself became active - clear highlights but keep overlay window visible
-                // This prevents highlighting Loupe's own UI elements while allowing
-                // users to interact with Loupe's main window
-                Task { @MainActor in
-                    // Pressing the mouse button is what brings Loupe forward, and what was
-                    // highlighted then is what the click is about
-                    guard self?.press == nil else { return }
-                    self?.clearHighlight()
-                    self?.loupeCameForward()
-                }
-            } else {
-                // Some other app (not target, not Loupe) became active - hide everything
-                Task { @MainActor in
-                    self?.clearHighlight()
-                    self?.cancelSelecting()
-                    self?.comingBack?.cancel()
-                    self?.isBringingAppForward = false
-                    self?.popoverController.setAside()
-                    self?.window?.orderOut(nil)
-                }
-            }
+            let pid = app.processIdentifier
+            // An app that has quit can come to the front for a moment too
+            guard pid > 0 else { return }
+            let notesKey = AnnotationStore.appKey(bundleIdentifier: app.bundleIdentifier, appName: app.localizedName ?? "Unknown")
+            MainActor.assumeIsolated { self?.keepKeyboard(from: pid, notesKey: notesKey) }
+            Task { @MainActor in self?.appDidActivate(pid, notesKey: notesKey) }
         }
         workspaceObservers.append(activateObserver)
 
@@ -575,6 +578,63 @@ public final class OverlayWindowController: NSWindowController {
         ].map { local.addObserver(forName: $0, object: nil, queue: .main, using: refresh) }
     }
 
+    /// An app came to the front. When that's because the inspected app quit or is starting again,
+    /// the person may be in the middle of a word, so the note's keyboard comes before the rest.
+    private func keepKeyboard(from pid: pid_t, notesKey: String) {
+        guard !isClosed, hasUnfinishedNote else { return }
+        if isAppBack(pid, notesKey: notesKey) {
+            popoverController.appDidReturn(as: pid, cameForward: true)
+        } else if didAppQuit(leaving: pid) {
+            popoverController.keepWriting()
+        }
+    }
+
+    /// Whether this app came to the front because the inspected one quit
+    private func didAppQuit(leaving pid: pid_t) -> Bool {
+        guard pid != targetApp.id else { return false }
+        return frontApp == targetApp.id && targetApp.hasQuit || popoverController.isTakingAppsPlace
+    }
+
+    /// Whether this is the inspected app, started again after it quit. An agent can do that so
+    /// quickly that Loupe hasn't heard about the first part yet.
+    private func isAppBack(_ pid: pid_t, notesKey: String) -> Bool {
+        notesKey == targetApp.notesKey && pid != targetApp.id && (isAppGone || targetApp.hasQuit)
+    }
+
+    /// An app came to the front, so show the overlay or make way
+    private func appDidActivate(_ pid: pid_t, notesKey: String) {
+        guard !isClosed else { return }
+        let hasQuit = didAppQuit(leaving: pid)
+        frontApp = pid
+        // Escape belongs to Loupe only while the inspected app or Loupe is in front
+        applyMouseHandling()
+
+        if hasUnfinishedNote, isAppBack(pid, notesKey: notesKey) {
+            // `appDidReturn(as:)` is about to say so
+            appDidQuit()
+        } else if hasUnfinishedNote, hasQuit {
+            appDidQuit()
+        } else if pid == targetApp.id {
+            window?.orderFront(nil)
+            followTarget()
+            appCameForward()
+        } else if pid == ProcessInfo.processInfo.processIdentifier {
+            // Clear highlights but keep the overlay visible. This prevents highlighting Loupe's
+            // own UI elements while allowing users to interact with Loupe's main window.
+            // Pressing the mouse button is what brings Loupe forward, and what was highlighted
+            // then is what the click is about.
+            guard press == nil else { return }
+            clearHighlight()
+            loupeCameForward()
+        } else {
+            clearHighlight()
+            cancelSelecting()
+            stopComingBack()
+            popoverController.setAside()
+            window?.orderOut(nil)
+        }
+    }
+
     // MARK: Coming back to a note
 
     /// Loupe hears about a click a few milliseconds after the app it was in has come forward
@@ -595,6 +655,8 @@ public final class OverlayWindowController: NSWindowController {
     /// Not after a click on the toolbar, which may be to copy notes for an agent in the app the
     /// person is using, or when one of Loupe's own windows opened.
     private func loupeCameForward() {
+        // Already on the way there
+        guard comingBack == nil else { return }
         comeBack(after: Self.clickDelay) { overlay in
             let clickedToolbar = ProcessInfo.processInfo.systemUptime - overlay.toolbarUsedAt < 1
             if !clickedToolbar, !overlay.isLoupeBusy { overlay.returnToNote() }
@@ -604,20 +666,33 @@ public final class OverlayWindowController: NSWindowController {
     /// Head for the note that was set aside after a moment, unless the person has moved on by then
     private func comeBack(after delay: Duration, _ action: @escaping @MainActor (OverlayWindowController) -> Void) {
         comingBack?.cancel()
+        comingBack = nil
         guard popoverController.isSetAside else { return }
         comingBack = Task { [weak self] in
             try? await Task.sleep(for: delay)
-            guard !Task.isCancelled, let self, self.popoverController.isSetAside else { return }
-            action(self)
+            // One that was just reopened comes up beside its element, which takes a moment to find
+            for _ in 0..<20 where self?.finding != nil { try? await Task.sleep(for: .milliseconds(50)) }
+            guard !Task.isCancelled, let self else { return }
+            self.comingBack = nil
+            if self.popoverController.isSetAside { action(self) }
         }
+    }
+
+    /// The person has moved on
+    private func stopComingBack() {
+        comingBack?.cancel()
+        comingBack = nil
+        isBringingAppForward = false
     }
 
     /// Take the person back to the note that was set aside
     private func returnToNote() {
-        if appIsMenuBarOnly {
-            // There's no window to bring forward, so its notes are written with Loupe in front
+        if appIsMenuBarOnly || isAppGone {
+            // There's no window to bring forward, so the note is written with Loupe in front
             NSApp.activate()
-            bringNoteBack()
+            comeBack(after: .zero) { $0.bringNoteBack() }
+        } else if isAppInFront {
+            comeBack(after: .zero) { $0.bringNoteBack() }
         } else {
             // The note comes back with the app
             isBringingAppForward = true
@@ -638,11 +713,143 @@ public final class OverlayWindowController: NSWindowController {
         if let openNoteID { onNoteOpened?(openNoteID) }
     }
 
+    private var isAppInFront: Bool {
+        NSWorkspace.shared.frontmostApplication?.processIdentifier == targetApp.id
+    }
+
+    // MARK: Keeping a half-written note
+
+    /// Closing the open note now would lose something the person typed
+    var hasUnfinishedNote: Bool { popoverController.unsavedText != nil }
+
+    /// Keep what's typed so far with the app it's about. Once the note is added or cancelled,
+    /// there's nothing left to keep.
+    private func keepDraft() {
+        // Everything Loupe closes itself, when inspecting stops, stays kept
+        guard !isClosed, let drafts else { return }
+        let draft = popoverController.unsavedText.map { text in
+            guard let noteID = popoverController.shownNoteID else {
+                return NoteDraft(
+                    text: text,
+                    elements: selection.elements.map(\.details),
+                    windowTitle: selection.windowTitle,
+                    canPickMore: popoverController.takesMoreElements
+                )
+            }
+            return NoteDraft(text: text, noteID: noteID)
+        }
+        drafts.keep(draft, for: targetApp.notesKey)
+    }
+
+    /// Open the note, reply or edit that was left half-written in this app, if there is one. It
+    /// comes back the way one that was set aside for another app does.
+    /// - Returns: Whether there is one. The app then comes to the front with it.
+    func reopenDraft() -> Bool {
+        guard let draft = drafts?.draft(for: targetApp.notesKey) else { return false }
+        if let id = draft.noteID {
+            guard annotationStore.note(id: id) != nil else {
+                // Deleted since, so there's nothing left to reply to
+                drafts?.keep(nil, for: targetApp.notesKey)
+                return false
+            }
+            openNote(id: id, unfinished: draft.text)
+        } else {
+            selection = NoteSelection(draft: draft, read: inspector.readDetails)
+            openNewNote(canPickMore: draft.canPickMore, unfinished: draft.text)
+        }
+        guard isPopoverActive else { return false }
+
+        findNoteElements()
+        finding = Task { [weak self, noteLocator, elements = noteElementsToFind, app = targetApp] in
+            await self?.readPlaces(forNote: draft.noteID)
+            await noteLocator?.locateNow(elements, in: app, needsWindow: true)
+            guard let self, !self.isClosed else { return }
+            self.updateAnnotationBadges()
+            self.putNoteBesideElements()
+            self.finding = nil
+        }
+        returnToNote()
+        return true
+    }
+
+    /// The inspected app quit while a note is half-written. The note stays open, since the app is
+    /// often back in a moment: an agent that rebuilds it quits it and opens it again.
+    func appDidQuit() {
+        guard !isAppGone else { return }
+        isAppGone = true
+        stopComingBack()
+        selection.appDidQuit()
+        cancelBox()
+        press = nil
+        clearHighlight()
+        setHoveredBadge(nil)
+        menuBarIcons = []
+        updateMenuBarBadges(redraw: true)
+        window?.orderOut(nil)
+    }
+
+    /// The inspected app was started again while a note is half-written, so the note goes on with
+    /// the app as it is now
+    func appDidReturn(as app: TargetApp) {
+        // It may have been replaced before Loupe heard that it quit
+        appDidQuit()
+        isAppGone = false
+        targetApp = app
+        appIsMenuBarOnly = app.isMenuBarOnlyNow
+        findNoteElements()
+        popoverController.appDidReturn(as: app.id)
+        // It can come to the front before Loupe hears that it's running
+        if isAppInFront { appDidActivate(app.id, notesKey: app.notesKey) }
+    }
+
+    /// What the open note is about, leaving out anything that was picked just now
+    private var noteElementsToFind: [NoteElement] {
+        let elements = popoverController.shownNoteID.map { annotationStore.note(id: $0)?.elements ?? [] }
+        return (elements ?? selection.elementsToFind).filter(NoteLocator.isTrackable)
+    }
+
+    /// Look for what the open note is about, since the app has quit since that was picked
+    private func findNoteElements() {
+        findsNoteElements = true
+        noteLocator?.draftElements = selection.elementsToFind
+        lostElementIDs = Set(noteElementsToFind.map(\.id))
+    }
+
+    /// See what has turned up, and put the note beside it
+    private func checkLostElements() {
+        // Behind another app's windows there's nothing to put it beside yet
+        guard findsNoteElements, let noteLocator, window?.isVisible == true || popoverController.isSetAside else { return }
+        let ids = noteElementsToFind.map(\.id)
+        for id in ids where noteLocator.checkedIDs.contains(id) {
+            if let location = noteLocator.locations[id] {
+                selection.didLook(for: id, location, currentWindowFrame: appWindowFrame)
+            }
+        }
+        let wereLost = lostElementIDs
+        lostElementIDs = Set(ids.filter { !noteLocator.checkedIDs.contains($0) || noteLocator.isMissing($0) })
+        if ids.contains(where: { wereLost.contains($0) && !lostElementIDs.contains($0) }) {
+            putNoteBesideElements()
+        }
+    }
+
+    /// Put the open note beside what it's about, if that isn't where it was
+    private func putNoteBesideElements() {
+        let note = popoverController.shownNoteID.flatMap(annotationStore.note(id:))
+        let area = note.map(areaOfNote) ?? selection.area(leavingOut: lostElementIDs)
+        guard area != noteArea, let place = notePlace(
+            beside: area,
+            isGroup: note?.isGroup ?? (selection.elements.count > 1),
+            number: note.map(numberFrame(of:)) ?? newNumberFrame
+        ) else { return }
+        noteArea = area
+        popoverController.move(besideElementFrame: place.frame, preferredEdge: place.edge)
+    }
+
     /// Keep the overlay over an open menu or dropdown, else over the app's window. The window's
     /// frame is read off the main thread, one read at a time, so an app that isn't answering
     /// leaves the overlay where it was rather than freezing Loupe.
     private func followTarget() {
-        guard !isClosed else { return }
+        guard !isClosed, !isAppGone else { return }
         if let menuSurface {
             place(over: menuSurface.frame)
         } else if appIsMenuBarOnly {
@@ -661,7 +868,7 @@ public final class OverlayWindowController: NSWindowController {
 
     private func didReadWindowFrame(_ frame: CGRect?) {
         // A menu may have opened, or inspecting stopped, while the app was answering
-        guard !isClosed, let frame else { return }
+        guard !isClosed, !isAppGone, let frame else { return }
         if appWindowFrame != frame {
             if let old = appWindowFrame { selection.windowDidMove(from: old, to: frame) }
             appWindowFrame = frame
@@ -753,9 +960,11 @@ public final class OverlayWindowController: NSWindowController {
         }
         // Runs several times a second, so redraw only when a badge actually changed
         if badges != overlayState.annotationBadges { overlayState.annotationBadges = badges }
+        checkLostElements()
         updateSelection()
         // Keep an open note window's "can't find this element" line in step with its badge
-        popoverController.elementsMissingDidChange(Set(badges.flatMap(\.elements).filter(\.isMissing).map(\.id)))
+        let missing = badges.flatMap(\.elements).filter(\.isMissing).map(\.id)
+        popoverController.elementsMissingDidChange(Set(missing + selection.elements.filter(\.isMissing).map(\.id)))
     }
 
     /// A note's number, on the corner of what the note is about
@@ -836,6 +1045,13 @@ public final class OverlayWindowController: NSWindowController {
             x: max(radius, min(position.x, overlay.width - radius)),
             y: max(radius, min(position.y, overlay.height - radius))
         )
+    }
+
+    /// The spot a number takes up with the white ring around it
+    /// - Parameter center: What `badgePosition` returns
+    nonisolated static func numberFrame(at center: CGPoint) -> CGRect {
+        let reach = AnnotationBadge.size / 2 + 1
+        return CGRect(x: center.x - reach, y: center.y - reach, width: reach * 2, height: reach * 2)
     }
 
     /// What a badge's tooltip says while Loupe can't find some of what its note is about
@@ -1036,32 +1252,31 @@ public final class OverlayWindowController: NSWindowController {
     }
 
     /// Open a saved note to edit it, read replies, or delete it
-    /// - Parameter areaAX: Where to open it, when the caller knows what the badge was on
-    ///   (a menu can close between pressing Space on a badge and the window opening)
-    private func openNote(id: UUID, areaAX: CGRect? = nil) {
+    /// - Parameters:
+    ///   - areaAX: Where to open it, when the caller knows what the badge was on
+    ///     (a menu can close between pressing Space on a badge and the window opening)
+    ///   - unfinished: A reply or an edit that was left half-written. The window then waits out of
+    ///     sight until the note comes back.
+    private func openNote(id: UUID, areaAX: CGRect? = nil, unfinished: NoteText? = nil) {
         guard !isPopoverActive,
               let note = annotationStore.annotations.first(where: { $0.id == id }) else {
             return
         }
         cancelSelecting()
 
-        // Beside everything the note is about, as far as Loupe can find it. A note inside a
-        // closed menu has no badge on screen: open it at its menu bar icon.
-        let badge = overlayState.annotationBadges.first { $0.id == id }
-        let area = areaAX ?? badge?.areaAX ?? frameForNoteWithoutBadge(note)
-        guard var elementScreenFrame = convertAXFrameToScreen(area) else {
-            return
-        }
-        if note.isGroup { elementScreenFrame = elementScreenFrame.insetBy(dx: -Self.groupMargin, dy: -Self.groupMargin) }
+        let area = areaAX ?? areaOfNote(note)
+        guard let place = notePlace(beside: area, isGroup: note.isGroup, number: numberFrame(of: note)) else { return }
 
         setHoveredBadge(nil)
         isPopoverActive = true
+        noteArea = area
 
         popoverController.showNote(
             note,
-            forElementFrame: elementScreenFrame,
-            preferredEdge: note.isGroup ? edgeWithRoom(beside: elementScreenFrame) : preferredPopoverEdge(for: elementScreenFrame),
+            forElementFrame: place.frame,
+            preferredEdge: place.edge,
             summary: NoteElementSummary(annotation: note),
+            unfinished: unfinished,
             onPointAtElement: { [weak self] elementID in
                 self?.pointedElementID = elementID
                 self?.updateSelection()
@@ -1086,8 +1301,15 @@ public final class OverlayWindowController: NSWindowController {
             }
         )
         updateSelection()
-        popoverController.elementsMissingDidChange(Set((badge?.elements ?? []).filter(\.isMissing).map(\.id)))
-        onNoteOpened?(id)
+        let elements = overlayState.annotationBadges.first { $0.id == id }?.elements ?? []
+        popoverController.elementsMissingDidChange(Set(elements.filter(\.isMissing).map(\.id)))
+        if openNoteID != nil { onNoteOpened?(id) }
+    }
+
+    /// Around everything a saved note is about, as far as Loupe can find it. A note inside a
+    /// closed menu has no badge on screen, so that's its menu bar icon. AX coordinates.
+    private func areaOfNote(_ note: Annotation) -> CGRect {
+        overlayState.annotationBadges.first { $0.id == note.id }?.areaAX ?? frameForNoteWithoutBadge(note)
     }
 
     private func noteWindowDidClose() {
@@ -1095,6 +1317,65 @@ public final class OverlayWindowController: NSWindowController {
         // A box may still be on its way to the note that was open
         cancelBox()
         startOver()
+        onNoteClosed?()
+
+        guard let id = nextNoteID else { return }
+        nextNoteID = nil
+        DispatchQueue.main.async { [weak self] in
+            // Not when it closed because the person went to another app
+            guard let self, !self.isClosed, self.isAppInFront || NSApp.isActive else { return }
+            self.openNote(id: id)
+        }
+    }
+
+    /// Where the note window goes for what the note is about: the frame to put it beside (AppKit
+    /// screen coordinates), and on which side
+    /// - Parameter number: The spot for the note's number, which the window doesn't cover either
+    private func notePlace(beside areaAX: CGRect, isGroup: Bool, number: CGRect?) -> (frame: CGRect, edge: NSRectEdge)? {
+        guard var area = convertAXFrameToScreen(areaAX) else { return nil }
+        if isGroup { area = area.insetBy(dx: -Self.groupMargin, dy: -Self.groupMargin) }
+        let number = number ?? area
+        let edge = isGroup ? edgeWithRoom(beside: area.union(number)) : preferredPopoverEdge(for: area)
+        return (Self.extended(area, past: number, on: edge), edge)
+    }
+
+    /// What a note is about, made larger to take in its number too, but only in the direction the
+    /// window opens in. The window stays centered on what the note is about.
+    nonisolated static func extended(_ area: CGRect, past number: CGRect, on edge: NSRectEdge) -> CGRect {
+        let both = area.union(number)
+        switch edge {
+        case .minY, .maxY: return CGRect(x: area.minX, y: both.minY, width: area.width, height: both.height)
+        default: return CGRect(x: both.minX, y: area.minY, width: both.width, height: area.height)
+        }
+    }
+
+    /// The spot for the number of a note about these (AppKit screen coordinates). It's kept free
+    /// while a new note is written too: another note's number may be there already, and the window
+    /// opens in the same place once this one has its own.
+    /// - Parameters:
+    ///   - elements: In AX coordinates
+    ///   - badge: Where the note's number is, in overlay-local coordinates, if it has one. That's
+    ///     further to the left when there are newer notes about the same.
+    private func numberFrame(on elements: [(frame: CGRect, isStacked: Bool)], badge: CGPoint? = nil) -> CGRect? {
+        guard let overlay = window?.frame else { return nil }
+        let marked = elements.compactMap { element in
+            convertAXFrameToLocal(element.frame).map { (frame: $0, isStacked: element.isStacked) }
+        }
+        guard !marked.isEmpty else { return nil }
+        let corner = Self.badgePosition(on: marked, in: overlay.size)
+        let spot = Self.numberFrame(at: corner).union(Self.numberFrame(at: badge ?? corner))
+        return CGRect(x: overlay.minX + spot.minX, y: overlay.maxY - spot.maxY, width: spot.width, height: spot.height)
+    }
+
+    /// The spot of a saved note's number, or nil when it isn't on screen
+    private func numberFrame(of note: Annotation) -> CGRect? {
+        guard let badge = overlayState.annotationBadges.first(where: { $0.id == note.id }) else { return nil }
+        return numberFrame(on: AnnotationBadge.located(badge.elements).map { ($0.frameAX, $0.isStacked) }, badge: badge.position)
+    }
+
+    /// The spot for the number of the new note, as far as Loupe can find what it's about
+    private var newNumberFrame: CGRect? {
+        numberFrame(on: selection.located(leavingOut: lostElementIDs).map { ($0.visibleFrame, $0.details.isStacked) })
     }
 
     /// Which side of a group the note window opens on, so it doesn't cover what the note is about
@@ -1336,6 +1617,7 @@ public final class OverlayWindowController: NSWindowController {
         if isPopoverActive {
             elementLabelController.hide()
             popoverController.elementsDidChange(newNoteSummary)
+            keepDraft()
         } else if isAddKeyDown {
             clearHighlight()
             showLabel(for: selection.elements, hint: letGoHint, besidePointer: true)
@@ -1359,6 +1641,9 @@ public final class OverlayWindowController: NSWindowController {
     private func startOver() {
         selection = NoteSelection(read: inspector.readDetails)
         pointedElementID = nil
+        findsNoteElements = false
+        lostElementIDs = []
+        noteLocator?.draftElements = []
         updateSelection()
     }
 
@@ -1389,7 +1674,7 @@ public final class OverlayWindowController: NSWindowController {
         if !picked.isEmpty {
             // A menu closes when its note opens, so there's nothing left there to outline
             if !isPopoverActive || popoverController.canPickMore {
-                selected = picked.map { ($0.id, $0.visibleFrame, $0.details.isStacked) }
+                selected = picked.filter { !lostElementIDs.contains($0.id) }.map { ($0.id, $0.visibleFrame, $0.details.isStacked) }
             }
         } else if let noteID = popoverController.openNoteID ?? overlayState.hoveredBadgeID,
                   let badge = overlayState.annotationBadges.first(where: { $0.id == noteID }) {
@@ -1453,25 +1738,28 @@ public final class OverlayWindowController: NSWindowController {
     }
 
     /// Open the window for writing a new note on what's picked
-    /// - Parameter canPickMore: Whether more elements can be added while the note is written
-    private func openNewNote(canPickMore: Bool = true) {
+    /// - Parameters:
+    ///   - canPickMore: Whether more elements can be added while the note is written
+    ///   - unfinished: What was typed before, for a note that was left half-written. The window
+    ///     then waits out of sight until the note comes back.
+    private func openNewNote(canPickMore: Bool = true, unfinished: NoteText? = nil) {
         guard !isClosed, !isPopoverActive, !selection.isEmpty,
-              var area = convertAXFrameToScreen(selection.area) else {
+              let place = notePlace(beside: selection.area, isGroup: selection.elements.count > 1, number: newNumberFrame) else {
             return
         }
-        let isGroup = selection.elements.count > 1
-        if isGroup { area = area.insetBy(dx: -Self.groupMargin, dy: -Self.groupMargin) }
         // What's picked stays lit instead
         clearHighlight()
 
         // Enter modal state before showing popover
         isPopoverActive = true
+        noteArea = selection.area
 
         popoverController.showNewNote(
-            forElementFrame: area,
-            preferredEdge: isGroup ? edgeWithRoom(beside: area) : preferredPopoverEdge(for: area),
+            forElementFrame: place.frame,
+            preferredEdge: place.edge,
             summary: newNoteSummary,
             canPickMore: canPickMore,
+            unfinished: unfinished,
             onRemoveElement: { [weak self] id in self?.unpick(id) },
             onPointAtElement: { [weak self] id in
                 self?.pointedElementID = id
@@ -1767,13 +2055,15 @@ public final class OverlayWindowController: NSWindowController {
     // MARK: - Lifecycle
 
     public override func close() {
+        // What the person was writing is there when they come back to the app
+        keepDraft()
         // Reads still waiting on the app are ignored from here on
         isClosed = true
 
         // Remove click monitor before closing
         removeClickMonitor()
         cancelSelecting()
-        comingBack?.cancel()
+        stopComingBack()
 
         // Take any open note window down too. Its buttons work through this controller,
         // so left behind (when the inspected app quits or relaunches) it would stay on

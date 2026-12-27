@@ -27,9 +27,7 @@ public final class AppCoordinator {
     /// The currently selected target app
     public var selectedApp: TargetApp? {
         didSet {
-            annotationStore.selectApp(key: selectedApp.map {
-                AnnotationStore.appKey(bundleIdentifier: $0.bundleIdentifier, appName: $0.name)
-            })
+            annotationStore.selectApp(key: selectedApp?.notesKey)
 
             if let app = selectedApp {
                 inspector.setTargetApp(app)
@@ -40,8 +38,14 @@ public final class AppCoordinator {
                 inspector.clearTargetApp()
             }
 
-            // If toolbar is expanded, restart inspection on the new app
-            if floatingToolbar.isExpanded {
+            if let app = selectedApp, let previous = oldValue, previous.notesKey == app.notesKey,
+               !inspector.runningApps.contains(previous),
+               let overlayController, overlayController.hasUnfinishedNote {
+                // The same app, started again while a note is half-written: go on with that note
+                overlayController.appDidReturn(as: app)
+                noteLocator.start(app: app)
+            } else if floatingToolbar.isExpanded {
+                // If toolbar is expanded, restart inspection on the new app
                 stopInspection()
                 if selectedApp != nil {
                     startInspection()
@@ -67,6 +71,9 @@ public final class AppCoordinator {
 
     /// Finds notes' elements again after the app's layout changes, so badges follow them
     public let noteLocator: NoteLocator
+
+    /// Each app's half-written note. Agents don't get to see these.
+    @ObservationIgnored private let drafts = NoteDraftStore(fileURL: NoteDraftStore.defaultFileURL)
 
     /// Tells the person when an agent asks a question (made when the app starts)
     @ObservationIgnored private var questionNotifier: QuestionNotifier?
@@ -169,7 +176,17 @@ public final class AppCoordinator {
         }
 
         controller.onReturnToApp = { [weak self] in
-            Task { await self?.bringToFront(app) }
+            // The one that's running now, if it was restarted
+            guard let self, let app = self.selectedApp else { return }
+            Task { await self.bringToFront(app) }
+        }
+
+        controller.drafts = drafts
+        controller.onNoteClosed = { [weak self] in
+            // An app that quit stays selected only as long as a half-written note waits for it.
+            // The list is read again because macOS doesn't say when a menu-bar-only app opens
+            // or quits.
+            DispatchQueue.main.async { self?.refreshApps() }
         }
 
         controller.isInspectionActive = true
@@ -181,8 +198,10 @@ public final class AppCoordinator {
 
         // Bring target app forward AFTER overlay is shown
         // (showWindow can steal focus, so activate must come last).
+        // A note that was left half-written brings the app forward itself.
         // A menu-bar-only app has no window to bring forward; its menus open from its icon.
-        if !app.isMenuBarOnlyNow, let runningApp = NSRunningApplication(processIdentifier: app.id) {
+        if !controller.reopenDraft(), !app.isMenuBarOnlyNow,
+           let runningApp = NSRunningApplication(processIdentifier: app.id) {
             runningApp.activate(options: [])
         }
 
@@ -225,6 +244,8 @@ public final class AppCoordinator {
     /// Target app already has focus (it was activated on expand).
     private func stopInspectionAndReleaseFocus() {
         stopInspection()
+        // The app may have quit while a half-written note was waiting for it
+        DispatchQueue.main.async { [weak self] in self?.refreshApps() }
     }
 
     // MARK: - Services
@@ -281,6 +302,7 @@ public final class AppCoordinator {
 
     /// Keep the selection pointing at a running app: follow it when it relaunches,
     /// let go when it quits, and pick the remembered app back up when it returns.
+    /// While a note is half-written, wait for the app instead of letting go.
     private func reconcileSelectedApp() {
         let apps = inspector.runningApps
         guard let current = selectedApp else {
@@ -289,9 +311,12 @@ public final class AppCoordinator {
         }
         if apps.contains(current) { return }
 
-        if let bundleID = current.bundleIdentifier,
-           let relaunched = apps.first(where: { $0.bundleIdentifier == bundleID }) {
+        // Going by the same key as its notes also works for an app that was run from a terminal,
+        // which has no bundle identifier
+        if let relaunched = apps.first(where: { $0.notesKey == current.notesKey }) {
             selectedApp = relaunched
+        } else if let overlayController, overlayController.hasUnfinishedNote {
+            overlayController.appDidQuit()
         } else {
             selectedApp = nil
         }
@@ -333,6 +358,12 @@ public final class AppCoordinator {
             let pid = app?.processIdentifier
             MainActor.assumeIsolated {
                 guard let self, let pid, pid != ProcessInfo.processInfo.processIdentifier else { return }
+                if !self.inspector.runningApps.contains(where: { $0.id == pid }) {
+                    // One that a half-written note waits for can come to the front before macOS
+                    // says it has opened. Reading the list takes a moment, and the note may be
+                    // busy holding on to the keyboard just now.
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.refreshApps() }
+                }
                 self.recentAppIDs = AppListOrdering.noting(pid, in: self.recentAppIDs)
                 self.publishAppList()
             }
@@ -438,9 +469,7 @@ public final class AppCoordinator {
     public func openNote(id: UUID) {
         guard let note = annotationStore.note(id: id) else { return }
         inspector.refreshRunningApps()
-        guard let app = inspector.runningApps.first(where: {
-            AnnotationStore.appKey(bundleIdentifier: $0.bundleIdentifier, appName: $0.name) == note.appKey
-        }) else {
+        guard let app = inspector.runningApps.first(where: { $0.notesKey == note.appKey }) else {
             floatingToolbar.show()
             NSApplication.shared.activate(ignoringOtherApps: true)
             return
@@ -513,6 +542,7 @@ public final class AppCoordinator {
         inspectionShortcut.unregister()
         agentLink.stop()
         stopInspection()
+        drafts.saveNow()
         onboardingWindow.dismiss()
         toolbarTipController.dismiss()
     }
