@@ -630,6 +630,8 @@ final class AnnotationPopoverController {
     private var wiggleTask: Task<Void, Never>?
     /// Where the window sits when it isn't shaking
     private var restingX: CGFloat?
+    /// Which side of what the note is about the window is on
+    private var edge = NSRectEdge.maxX
     private var inspectedApp: pid_t
     /// The saved note the open window is showing; nil for a new note or when nothing is open
     private(set) var shownNoteID: UUID?
@@ -825,6 +827,7 @@ final class AnnotationPopoverController {
 
         self.onDismissCallback = onDismiss
         self.focusesOnOpen = focusesOnOpen
+        edge = preferredEdge
 
         // Note: Glassmorphism dim overlay removed - NSVisualEffectView with .behindWindow
         // covering all screens causes WindowServer hangs. The modal behavior (wiggle on
@@ -1128,19 +1131,15 @@ final class AnnotationPopoverController {
     }
 
     /// Resize the panel when its content grows or shrinks (a reply is added, the reply box
-    /// gets taller, details open), keeping the top edge in place and the panel on screen.
+    /// gets taller, details open, or the conversation has just been measured), keeping the
+    /// panel on screen.
     private func resizePanel(toFit size: CGSize) {
         guard let panel, size.width > 0, size.height > 0 else { return }
         let current = panel.frame
         let newSize = NSSize(width: ceil(size.width), height: ceil(size.height))
         guard abs(current.width - newSize.width) > 0.5 || abs(current.height - newSize.height) > 0.5 else { return }
 
-        var frame = NSRect(
-            x: current.minX,
-            y: current.maxY - newSize.height,
-            width: newSize.width,
-            height: newSize.height
-        )
+        var frame = Self.resized(current, to: newSize, on: edge)
         if let screen = panel.screen ?? NSScreen.screen(containing: current) ?? NSScreen.primaryScreen {
             frame = Self.moved(frame, onto: screen.visibleFrame)
         }
@@ -1154,11 +1153,23 @@ final class AnnotationPopoverController {
         }
     }
 
+    /// The window at its new size. The top stays in place, except above what the note is about:
+    /// there the window grows upward, or it would cover that and the note's number.
+    nonisolated static func resized(_ frame: NSRect, to size: NSSize, on edge: NSRectEdge) -> NSRect {
+        NSRect(
+            x: frame.minX,
+            y: edge == .minY ? frame.minY : frame.maxY - size.height,
+            width: size.width,
+            height: size.height
+        )
+    }
+
     /// Put the open note beside what it's about again, now that it's somewhere else
     /// - Parameters: The same as for `showNewNote`
     func move(besideElementFrame elementFrame: NSRect, preferredEdge: NSRectEdge) {
         guard let panel else { return }
         stopWiggling()
+        edge = preferredEdge
         panel.setFrameOrigin(calculatePanelOrigin(
             elementFrame: elementFrame, contentSize: panel.frame.size, preferredEdge: preferredEdge
         ))

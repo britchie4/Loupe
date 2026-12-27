@@ -96,6 +96,18 @@ struct NoteWindowTests {
         #expect(AnnotationPopoverController.moved(onTheLeft, onto: screen) == NSRect(x: 0, y: 0, width: 340, height: 220))
     }
 
+    @Test func aWindowAboveWhatTheNoteIsAboutGrowsUpward() {
+        let short = NSRect(x: 100, y: 300, width: 340, height: 140)
+        let tall = NSSize(width: 340, height: 260)
+        // The bottom stays in place, or the window would come down over what the note is about
+        #expect(AnnotationPopoverController.resized(short, to: tall, on: .minY) == NSRect(x: 100, y: 300, width: 340, height: 260))
+        #expect(AnnotationPopoverController.resized(NSRect(origin: short.origin, size: tall), to: short.size, on: .minY) == short)
+        // Beside it or below it, the top stays in place
+        for edge in [NSRectEdge.minX, .maxX, .maxY] {
+            #expect(AnnotationPopoverController.resized(short, to: tall, on: edge) == NSRect(x: 100, y: 180, width: 340, height: 260))
+        }
+    }
+
     @Test func aNoteThatIsOutOfSightStaysThereUntilThePersonComesBack() {
         let note = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 220), styleMask: .nonactivatingPanel, backing: .buffered, defer: true)
         ScreenSurroundings(note: note).giveNoteKeyboard()
