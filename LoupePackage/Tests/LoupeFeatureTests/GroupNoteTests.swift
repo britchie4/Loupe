@@ -339,6 +339,18 @@ struct GroupBadgeTests {
         }
     }
 
+    @Test func anOpenMenuHidesTheOutlineBehindIt() {
+        func outlines(menu: Bool, note: Bool, picksMore: Bool = true) -> Bool {
+            OverlayWindowController.outlinesPicked(isMenuOpen: menu, isNoteOpen: note, canPickMore: picksMore)
+        }
+        // While picking, and while writing the note, but not while the app has a menu open
+        #expect(outlines(menu: false, note: false))
+        #expect(outlines(menu: false, note: true))
+        #expect(!outlines(menu: true, note: true))
+        // A note about something in a menu, which closed when the note opened
+        #expect(!outlines(menu: false, note: true, picksMore: false))
+    }
+
     @Test func aTooltipLeavesWhatItsAboutInView() {
         func tooltip(on elements: [CGRect], stacked: Bool = false) -> CGRect {
             self.tooltip(at: number(on: elements, stacked: stacked), elements: elements, in: overlay)
