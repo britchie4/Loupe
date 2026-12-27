@@ -6,6 +6,27 @@
         <description>Updates for Loupe</description>
         <language>en</language>
         <item>
+            <title>Loupe 2.4.1</title>
+            <pubDate>Sun, 27 Dec 2026 02:42:04 +0000</pubDate>
+            <sparkle:version>14</sparkle:version>
+            <sparkle:shortVersionString>2.4.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <p>Loupe 2.4.1 is a small update. You no longer lose a half-written note when an app restarts or you stop inspecting it.</p>
+                <h3>Fixed</h3>
+                <ul>
+                    <li><b>A half-written note stays open when the app you're inspecting quits or restarts.</b> Before, you lost what you'd typed, for example when your agent rebuilt the app while you were writing. Now you can keep typing, and the note goes back beside what it's about once the app is open again.</li>
+                    <li><b>You also keep a half-written note when you click Exit, pick another app in the toolbar or quit Loupe.</b> It opens again the next time you inspect the app it belongs to. Cancel still throws it away.</li>
+                    <li>If Loupe can't find the button or label a half-written note is about, the note says so. You can still add the note, or hold ⌘ and click something else to include that too.</li>
+                    <li>An open note no longer covers its own number. Near the bottom of the screen, it no longer covers what it's about either.</li>
+                </ul>
+            ]]></description>
+            <enclosure url="https://github.com/britchie4/Loupe/releases/download/v2.4.1/Loupe-v2.4.1.dmg"
+                       type="application/octet-stream"
+                       sparkle:edSignature="4LdHdG8nGlG/+vKYtgsTZyWiRn4s3pzZQbVXNWC5CV57vnw9WeNEz7IIE3KLypd6kL0Oiav/6o+2Vvk2bD07Ag=="
+                       length="5404012" />
+        </item>
+        <item>
             <title>Loupe 2.4.0</title>
             <pubDate>Sat, 26 Dec 2026 03:25:22 +0000</pubDate>
             <sparkle:version>13</sparkle:version>
