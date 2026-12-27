@@ -13,7 +13,6 @@ struct ElementChips: View {
 
     @State private var pointedAtID: UUID?
     @State private var showsAll = false
-    @State private var height: CGFloat = 0
 
     /// Enough to check a selection at a glance without pushing the text box down
     static let shownAtFirst = 8
@@ -25,25 +24,25 @@ struct ElementChips: View {
     }
 
     var body: some View {
-        ScrollView(.vertical) {
-            ChipFlow(spacing: 6) {
-                ForEach(shown) { element in
-                    chip(element)
+        HeightOfContent(maximum: Self.maxHeight) {
+            ScrollView(.vertical) {
+                ChipFlow(spacing: 6) {
+                    ForEach(shown) { element in
+                        chip(element)
+                    }
+                    if shown.count < elements.count {
+                        Button("and \(elements.count - shown.count) more") { showsAll = true }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.secondary)
+                            .frame(height: 26)
+                            .padding(.horizontal, 4)
+                    }
                 }
-                if shown.count < elements.count {
-                    Button("and \(elements.count - shown.count) more") { showsAll = true }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.secondary)
-                        .frame(height: 26)
-                        .padding(.horizontal, 4)
-                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .font(.callout)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+            .scrollBounceBehavior(.basedOnSize)
         }
-        .scrollBounceBehavior(.basedOnSize)
-        .frame(height: min(max(height, 26), Self.maxHeight))
         .onChange(of: elements) {
             // A chip that's removed can't say the pointer left it
             if !elements.contains(where: { $0.id == pointedAtID }) { pointedAtID = nil }
@@ -93,6 +92,23 @@ struct ElementChips: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(isMissing ? "\(element.name), not on screen right now" : element.name)
+    }
+}
+
+/// Makes a scroll view as tall as what's in it, up to a limit. Measuring that and keeping it in a
+/// state takes a second layout, so a new line of chips jumped in while the rest of the note was
+/// still growing smoothly.
+private struct HeightOfContent: Layout {
+    let maximum: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) -> CGSize {
+        guard let scrollView = subviews.first else { return .zero }
+        let size = scrollView.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
+        return CGSize(width: size.width, height: min(size.height, maximum))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Void) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }
 

@@ -322,6 +322,8 @@ struct AnnotationPopover: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(windowState.text.newNote.isBlank)
             }
+            // While the note grows, the hint's new words would already show where they end up
+            .geometryGroup()
         }
         .padding(14)
     }
@@ -735,6 +737,7 @@ final class AnnotationPopoverController {
     /// Show what the new note is about after elements were added or removed
     func elementsDidChange(_ summary: NoteElementSummary) {
         windowState?.resizeSmoothly { windowState?.summary = summary }
+        fitWindow()
     }
 
     /// Show a saved note as a conversation the user can reply to, edit, or delete
@@ -793,6 +796,7 @@ final class AnnotationPopoverController {
         let missing = missingIDs.intersection(windowState.summary.elementIDs)
         guard windowState.missingElementIDs != missing else { return }
         windowState.resizeSmoothly { windowState.missingElementIDs = missing }
+        fitWindow()
     }
 
     /// Bring the open note window up to date after notes changed outside it, for example

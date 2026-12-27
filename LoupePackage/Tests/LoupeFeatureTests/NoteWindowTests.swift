@@ -1,5 +1,6 @@
 import Testing
 import AppKit
+import SwiftUI
 import ApplicationServices
 @testable import LoupeFeature
 
@@ -181,6 +182,45 @@ struct NoteWindowTests {
         // Not a moment later, when the end of the note would already have been drawn cut off
         #expect(window.frame.height > waiting.height + 10)
         #expect(window.frame.maxY == waiting.maxY)
+    }
+
+    @Test func addedElementsAndTheRoomForThemArriveTogether() async throws {
+        let controller = AnnotationPopoverController(inspectedApp: 1)
+        defer { controller.dismiss(animated: false) }
+        let others = NSApplication.shared.windows
+        controller.showNote(
+            note(status: .pending),
+            forElementFrame: NSRect(x: 100, y: 500, width: 60, height: 28),
+            preferredEdge: .maxX,
+            summary: NoteElementSummary(element: element(), appName: "TextEdit"),
+            unfinished: NoteText(),
+            onEdit: { _ in nil },
+            onReply: { _ in nil },
+            onDelete: {}
+        )
+        let window = try #require(NSApplication.shared.windows.first { !others.contains($0) })
+        try await Task.sleep(for: .milliseconds(100))
+        let waiting = window.frame
+
+        // Enough of them to need more than one line
+        let elements = (0..<6).map { _ in NoteElement(element()) }
+        controller.elementsDidChange(NoteElementSummary(elements: elements, appName: "TextEdit"))
+        let grown = window.frame
+        #expect(grown.height > waiting.height + 50)
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(window.frame == grown)
+    }
+
+    @Test func elementNamesTakeTheHeightTheyNeedUpToALimit() {
+        func height(_ names: [String]) -> CGFloat {
+            let elements = names.map { NoteElementSummary.Element(id: UUID(), name: $0) }
+            let chips = ElementChips(elements: elements, missingIDs: [], onRemove: { _ in }, onPointAt: { _ in })
+            return NSHostingView(rootView: chips.frame(width: 312)).fittingSize.height
+        }
+        let long = "A name so long that it takes a whole line to itself, shortened to fit"
+        #expect(height(["Save"]) == 26)
+        #expect(height([long, long]) == 58)
+        #expect(height(Array(repeating: long, count: 8)) == 186)
     }
 
     @Test func aWindowThatDoesNotGetTheKeyboardAsksOnce() {
