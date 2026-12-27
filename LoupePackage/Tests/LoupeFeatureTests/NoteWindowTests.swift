@@ -96,16 +96,91 @@ struct NoteWindowTests {
         #expect(AnnotationPopoverController.moved(onTheLeft, onto: screen) == NSRect(x: 0, y: 0, width: 340, height: 220))
     }
 
-    @Test func aWindowAboveWhatTheNoteIsAboutGrowsUpward() {
-        let short = NSRect(x: 100, y: 300, width: 340, height: 140)
-        let tall = NSSize(width: 340, height: 260)
-        // The bottom stays in place, or the window would come down over what the note is about
-        #expect(AnnotationPopoverController.resized(short, to: tall, on: .minY) == NSRect(x: 100, y: 300, width: 340, height: 260))
-        #expect(AnnotationPopoverController.resized(NSRect(origin: short.origin, size: tall), to: short.size, on: .minY) == short)
-        // Beside it or below it, the top stays in place
-        for edge in [NSRectEdge.minX, .maxX, .maxY] {
-            #expect(AnnotationPopoverController.resized(short, to: tall, on: edge) == NSRect(x: 100, y: 180, width: 340, height: 260))
+    // MARK: Getting taller and shorter
+
+    private static let screen = NSRect(x: 0, y: 0, width: 1470, height: 923)
+
+    /// The window after its note gets each of these heights in turn
+    private func windows(from start: NSRect, on edge: NSRectEdge, heights: [CGFloat]) -> [(frame: NSRect, keepsBottomEdge: Bool)] {
+        var steps = [(frame: start, keepsBottomEdge: edge == .minY)]
+        for height in heights {
+            let last = steps[steps.count - 1]
+            steps.append(AnnotationPopoverController.resized(
+                last.frame, to: NSSize(width: 340, height: height), on: edge, keepsBottomEdge: last.keepsBottomEdge, in: Self.screen
+            ))
         }
+        return Array(steps.dropFirst())
+    }
+
+    @Test func aWindowAboveWhatTheNoteIsAboutGrowsUpward() {
+        // The bottom stays in place, or the window would come down over what the note is about
+        let short = NSRect(x: 100, y: 300, width: 340, height: 140)
+        let steps = windows(from: short, on: .minY, heights: [260, 140])
+        #expect(steps.map(\.frame) == [NSRect(x: 100, y: 300, width: 340, height: 260), short])
+        #expect(steps.map(\.keepsBottomEdge) == [true, true])
+    }
+
+    @Test(arguments: [NSRectEdge.minX, .maxX, .maxY])
+    func aWindowBesideOrBelowGrowsDownward(on edge: NSRectEdge) {
+        let short = NSRect(x: 100, y: 300, width: 340, height: 140)
+        let steps = windows(from: short, on: edge, heights: [260, 140])
+        #expect(steps.map(\.frame) == [NSRect(x: 100, y: 180, width: 340, height: 260), short])
+        #expect(steps.map(\.keepsBottomEdge) == [false, false])
+    }
+
+    @Test(arguments: [0, 50] as [CGFloat])
+    func aWindowBesideGrowsUpwardWithoutRoomBelow(room: CGFloat) {
+        // Only one edge moves, so nothing in the note jumps, and it goes back to where it was
+        let short = NSRect(x: 100, y: room, width: 340, height: 140)
+        let steps = windows(from: short, on: .maxX, heights: [260, 140])
+        #expect(steps.map(\.frame) == [NSRect(x: 100, y: room, width: 340, height: 260), short])
+        #expect(steps.map(\.keepsBottomEdge) == [true, true])
+        // With room again, it grows downward
+        let line = windows(from: short, on: .maxX, heights: [140 + room])
+        #expect(line.map(\.frame.maxY) == [short.maxY])
+    }
+
+    @Test func aWindowBelowCoversAsLittleAsItCan() {
+        // What the note is about is right above it, so it only goes up as far as it has to
+        let short = NSRect(x: 100, y: 50, width: 340, height: 140)
+        #expect(windows(from: short, on: .maxY, heights: [260]).map(\.frame) == [NSRect(x: 100, y: 0, width: 340, height: 260)])
+    }
+
+    @Test(arguments: [NSRectEdge.minX, .maxX, .minY, .maxY])
+    func aWindowStaysOnScreen(on edge: NSRectEdge) {
+        for y in [0, 100, 400, 783] as [CGFloat] {
+            let start = NSRect(x: 100, y: y, width: 340, height: 140)
+            for step in windows(from: start, on: edge, heights: [260, 900, 300, 316, 140]) {
+                #expect(Self.screen.contains(step.frame))
+            }
+        }
+    }
+
+    @Test func aReplyAndTheRoomForItArriveTogether() async throws {
+        let controller = AnnotationPopoverController(inspectedApp: 1)
+        defer { controller.dismiss(animated: false) }
+        let others = NSApplication.shared.windows
+        var note = note(status: .pending)
+        // Left half-written, so the window stays out of sight
+        controller.showNote(
+            note,
+            forElementFrame: NSRect(x: 100, y: 500, width: 60, height: 28),
+            preferredEdge: .maxX,
+            summary: NoteElementSummary(element: element(), appName: "TextEdit"),
+            unfinished: NoteText(),
+            onEdit: { _ in nil },
+            onReply: { _ in nil },
+            onDelete: {}
+        )
+        let window = try #require(NSApplication.shared.windows.first { !others.contains($0) })
+        try await Task.sleep(for: .milliseconds(100))
+        let waiting = window.frame
+
+        note.replies.append(NoteReply(author: .agent, text: "Bold text, or a bold label?"))
+        controller.notesDidChange([note])
+        // Not a moment later, when the end of the note would already have been drawn cut off
+        #expect(window.frame.height > waiting.height + 10)
+        #expect(window.frame.maxY == waiting.maxY)
     }
 
     @Test func aNoteThatIsOutOfSightStaysThereUntilThePersonComesBack() {
