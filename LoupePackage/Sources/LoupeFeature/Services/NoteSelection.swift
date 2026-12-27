@@ -106,8 +106,13 @@ final class NoteSelection {
 
     /// - Parameter lost: What hasn't turned up yet since the app was started again
     func area(leavingOut lost: Set<UUID>) -> CGRect {
+        located(leavingOut: lost).map(\.visibleFrame).reduce(.null) { $0.union($1) }
+    }
+
+    /// The elements Loupe can find, or all of them, where they were last seen, when it can't find any
+    func located(leavingOut lost: Set<UUID>) -> [PickedElement] {
         let found = elements.filter { !$0.isMissing && !lost.contains($0.id) }
-        return (found.isEmpty ? elements : found).map(\.visibleFrame).reduce(.null) { $0.union($1) }
+        return found.isEmpty ? elements : found
     }
 
     /// The picked element at a point (AX coordinates): the smallest, where one is inside another

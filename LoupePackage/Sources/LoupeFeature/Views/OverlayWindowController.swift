@@ -836,8 +836,11 @@ public final class OverlayWindowController: NSWindowController {
     private func putNoteBesideElements() {
         let note = popoverController.shownNoteID.flatMap(annotationStore.note(id:))
         let area = note.map(areaOfNote) ?? selection.area(leavingOut: lostElementIDs)
-        guard area != noteArea,
-              let place = notePlace(beside: area, isGroup: note?.isGroup ?? (selection.elements.count > 1)) else { return }
+        guard area != noteArea, let place = notePlace(
+            beside: area,
+            isGroup: note?.isGroup ?? (selection.elements.count > 1),
+            number: note.map(numberFrame(of:)) ?? newNumberFrame
+        ) else { return }
         noteArea = area
         popoverController.move(besideElementFrame: place.frame, preferredEdge: place.edge)
     }
@@ -1042,6 +1045,13 @@ public final class OverlayWindowController: NSWindowController {
             x: max(radius, min(position.x, overlay.width - radius)),
             y: max(radius, min(position.y, overlay.height - radius))
         )
+    }
+
+    /// The spot a number takes up with the white ring around it
+    /// - Parameter center: What `badgePosition` returns
+    nonisolated static func numberFrame(at center: CGPoint) -> CGRect {
+        let reach = AnnotationBadge.size / 2 + 1
+        return CGRect(x: center.x - reach, y: center.y - reach, width: reach * 2, height: reach * 2)
     }
 
     /// What a badge's tooltip says while Loupe can't find some of what its note is about
@@ -1255,7 +1265,7 @@ public final class OverlayWindowController: NSWindowController {
         cancelSelecting()
 
         let area = areaAX ?? areaOfNote(note)
-        guard let place = notePlace(beside: area, isGroup: note.isGroup) else { return }
+        guard let place = notePlace(beside: area, isGroup: note.isGroup, number: numberFrame(of: note)) else { return }
 
         setHoveredBadge(nil)
         isPopoverActive = true
@@ -1320,11 +1330,52 @@ public final class OverlayWindowController: NSWindowController {
 
     /// Where the note window goes for what the note is about: the frame to put it beside (AppKit
     /// screen coordinates), and on which side
-    private func notePlace(beside areaAX: CGRect, isGroup: Bool) -> (frame: CGRect, edge: NSRectEdge)? {
-        guard let frame = convertAXFrameToScreen(areaAX) else { return nil }
-        guard isGroup else { return (frame, preferredPopoverEdge(for: frame)) }
-        let area = frame.insetBy(dx: -Self.groupMargin, dy: -Self.groupMargin)
-        return (area, edgeWithRoom(beside: area))
+    /// - Parameter number: The spot for the note's number, which the window doesn't cover either
+    private func notePlace(beside areaAX: CGRect, isGroup: Bool, number: CGRect?) -> (frame: CGRect, edge: NSRectEdge)? {
+        guard var area = convertAXFrameToScreen(areaAX) else { return nil }
+        if isGroup { area = area.insetBy(dx: -Self.groupMargin, dy: -Self.groupMargin) }
+        let number = number ?? area
+        let edge = isGroup ? edgeWithRoom(beside: area.union(number)) : preferredPopoverEdge(for: area)
+        return (Self.extended(area, past: number, on: edge), edge)
+    }
+
+    /// What a note is about, made larger to take in its number too, but only in the direction the
+    /// window opens in. The window stays centered on what the note is about.
+    nonisolated static func extended(_ area: CGRect, past number: CGRect, on edge: NSRectEdge) -> CGRect {
+        let both = area.union(number)
+        switch edge {
+        case .minY, .maxY: return CGRect(x: area.minX, y: both.minY, width: area.width, height: both.height)
+        default: return CGRect(x: both.minX, y: area.minY, width: both.width, height: area.height)
+        }
+    }
+
+    /// The spot for the number of a note about these (AppKit screen coordinates). It's kept free
+    /// while a new note is written too: another note's number may be there already, and the window
+    /// opens in the same place once this one has its own.
+    /// - Parameters:
+    ///   - elements: In AX coordinates
+    ///   - badge: Where the note's number is, in overlay-local coordinates, if it has one. That's
+    ///     further to the left when there are newer notes about the same.
+    private func numberFrame(on elements: [(frame: CGRect, isStacked: Bool)], badge: CGPoint? = nil) -> CGRect? {
+        guard let overlay = window?.frame else { return nil }
+        let marked = elements.compactMap { element in
+            convertAXFrameToLocal(element.frame).map { (frame: $0, isStacked: element.isStacked) }
+        }
+        guard !marked.isEmpty else { return nil }
+        let corner = Self.badgePosition(on: marked, in: overlay.size)
+        let spot = Self.numberFrame(at: corner).union(Self.numberFrame(at: badge ?? corner))
+        return CGRect(x: overlay.minX + spot.minX, y: overlay.maxY - spot.maxY, width: spot.width, height: spot.height)
+    }
+
+    /// The spot of a saved note's number, or nil when it isn't on screen
+    private func numberFrame(of note: Annotation) -> CGRect? {
+        guard let badge = overlayState.annotationBadges.first(where: { $0.id == note.id }) else { return nil }
+        return numberFrame(on: AnnotationBadge.located(badge.elements).map { ($0.frameAX, $0.isStacked) }, badge: badge.position)
+    }
+
+    /// The spot for the number of the new note, as far as Loupe can find what it's about
+    private var newNumberFrame: CGRect? {
+        numberFrame(on: selection.located(leavingOut: lostElementIDs).map { ($0.visibleFrame, $0.details.isStacked) })
     }
 
     /// Which side of a group the note window opens on, so it doesn't cover what the note is about
@@ -1693,7 +1744,7 @@ public final class OverlayWindowController: NSWindowController {
     ///     then waits out of sight until the note comes back.
     private func openNewNote(canPickMore: Bool = true, unfinished: NoteText? = nil) {
         guard !isClosed, !isPopoverActive, !selection.isEmpty,
-              let place = notePlace(beside: selection.area, isGroup: selection.elements.count > 1) else {
+              let place = notePlace(beside: selection.area, isGroup: selection.elements.count > 1, number: newNumberFrame) else {
             return
         }
         // What's picked stays lit instead
