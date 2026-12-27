@@ -582,7 +582,7 @@ extension View {
 // MARK: - Popover Panel
 
 /// Custom NSPanel subclass for popover-style presentation without a caret
-private class PopoverPanel: NSPanel {
+final class PopoverPanel: NSPanel {
     /// Called the first time typing goes to the window
     var onFirstKey: (() -> Void)?
     /// Called when typing goes to another window
@@ -595,8 +595,11 @@ private class PopoverPanel: NSPanel {
 
     override func becomeKey() {
         super.becomeKey()
-        onFirstKey?()
+        // Cleared first, because it can ask for the keyboard again. The window doesn't get it while
+        // the Mac is locked, and then this would go round and round until Loupe crashes.
+        let action = onFirstKey
         onFirstKey = nil
+        action?()
     }
 
     override func resignKey() {

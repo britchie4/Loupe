@@ -183,6 +183,18 @@ struct NoteWindowTests {
         #expect(window.frame.maxY == waiting.maxY)
     }
 
+    @Test func aWindowThatDoesNotGetTheKeyboardAsksOnce() {
+        let window = PopoverPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 220), styleMask: .nonactivatingPanel, backing: .buffered, defer: true)
+        var asked = 0
+        window.onFirstKey = { [unowned window] in
+            asked += 1
+            // What macOS does while the Mac is locked: it says yes, but the window hasn't got it
+            window.becomeKey()
+        }
+        window.becomeKey()
+        #expect(asked == 1)
+    }
+
     @Test func aNoteThatIsOutOfSightStaysThereUntilThePersonComesBack() {
         let note = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 340, height: 220), styleMask: .nonactivatingPanel, backing: .buffered, defer: true)
         ScreenSurroundings(note: note).giveNoteKeyboard()
