@@ -6,7 +6,9 @@ import Foundation
 
 /// An element picked for a new note, by clicking it or catching it in a box
 struct PickedElement: Identifiable, Sendable {
-    let element: UncheckedElement
+    /// The element itself, as long as its app keeps running. After that it can only be found again
+    /// by what the note keeps about it.
+    fileprivate(set) var element: UncheckedElement?
     /// What the note keeps about it. A box only knows its name and place at first; the rest is
     /// read while the person writes.
     fileprivate(set) var details: NoteElement
@@ -14,6 +16,8 @@ struct PickedElement: Identifiable, Sendable {
     fileprivate(set) var visibleFrame: CGRect
     /// Everything the hover read about it, when it was picked by clicking
     let info: AXElementInfo?
+    /// Loupe looked for it again and couldn't find it
+    fileprivate(set) var isMissing = false
 
     var id: UUID { details.id }
     var isRow: Bool { details.role == kAXRowRole }
@@ -46,9 +50,25 @@ struct PickedElement: Identifiable, Sendable {
         info = nil
     }
 
+    /// An element of a note that was left half-written
+    fileprivate init(_ details: NoteElement) {
+        self.details = details
+        visibleFrame = details.frame
+        info = nil
+    }
+
+    /// Whether both are the same element in the app
+    fileprivate func isSame(as other: PickedElement) -> Bool {
+        if let element, let otherElement = other.element { return element.isSame(as: otherElement) }
+        // One of them had to be found again, so go by where they are
+        return !isMissing && !other.isMissing && details.role == other.details.role
+            && visibleFrame.insetBy(dx: -1, dy: -1).contains(other.visibleFrame)
+            && other.visibleFrame.insetBy(dx: -1, dy: -1).contains(visibleFrame)
+    }
+
     /// Whether this is a list row with the other element inside it
     fileprivate func isRow(around other: PickedElement) -> Bool {
-        isRow && !element.isSame(as: other.element)
+        isRow && !isMissing && !other.isMissing && !isSame(as: other)
             && visibleFrame.insetBy(dx: -1, dy: -1).contains(other.visibleFrame)
     }
 }
@@ -69,20 +89,31 @@ final class NoteSelection {
     private let read: Reader
     private var reads: [Task<Void, Never>] = []
 
-    /// - Parameter read: Reads everything the note keeps about elements that were just picked
-    init(read: @escaping Reader) {
+    /// - Parameters:
+    ///   - draft: The half-written note to go on with, if there is one
+    ///   - read: Reads everything the note keeps about elements that were just picked
+    init(draft: NoteDraft? = nil, read: @escaping Reader) {
         self.read = read
+        elements = draft?.elements.map(PickedElement.init) ?? []
+        windowTitle = draft?.windowTitle
     }
 
     var isEmpty: Bool { elements.isEmpty }
 
-    /// Around everything picked (AX coordinates)
-    var area: CGRect { elements.map(\.visibleFrame).reduce(.null) { $0.union($1) } }
+    /// Around everything picked, as far as Loupe can find it, or else where it was last seen
+    /// (AX coordinates)
+    var area: CGRect { area(leavingOut: []) }
+
+    /// - Parameter lost: What hasn't turned up yet since the app was started again
+    func area(leavingOut lost: Set<UUID>) -> CGRect {
+        let found = elements.filter { !$0.isMissing && !lost.contains($0.id) }
+        return (found.isEmpty ? elements : found).map(\.visibleFrame).reduce(.null) { $0.union($1) }
+    }
 
     /// The picked element at a point (AX coordinates): the smallest, where one is inside another
     func element(at point: CGPoint) -> PickedElement? {
         elements
-            .filter { $0.visibleFrame.contains(point) }
+            .filter { !$0.isMissing && $0.visibleFrame.contains(point) }
             .min { $0.visibleFrame.width * $0.visibleFrame.height < $1.visibleFrame.width * $1.visibleFrame.height }
     }
 
@@ -128,6 +159,28 @@ final class NoteSelection {
         }
     }
 
+    // MARK: After the app was restarted
+
+    /// The app that everything was picked in isn't running anymore
+    func appDidQuit() {
+        for index in elements.indices { elements[index].element = nil }
+    }
+
+    /// The elements that have to be found again by what the note keeps about them
+    var elementsToFind: [NoteElement] { elements.filter { $0.element == nil }.map(\.details) }
+
+    /// Loupe looked for one of them
+    /// - Parameter location: Where it is now, or was last seen
+    func didLook(for id: UUID, _ location: NoteElementLocation, currentWindowFrame: CGRect?) {
+        guard let index = elements.firstIndex(where: { $0.id == id }) else { return }
+        elements[index].visibleFrame = location.frame(currentWindowFrame: currentWindowFrame)
+        elements[index].isMissing = location.isMissing
+        guard !location.isMissing else { return }
+        // The note goes by where it is now, not where it was before the app was restarted
+        elements[index].details.frame = location.frame
+        if let origin = location.windowOrigin { elements[index].details.windowFrame?.origin = origin }
+    }
+
     /// Everything the note keeps about its elements, once it has all been read
     func finished() async -> [NoteElement] {
         for read in reads { await read.value }
@@ -148,7 +201,7 @@ final class NoteSelection {
     /// give way to the row.
     static func adding(_ new: [PickedElement], to picked: [PickedElement]) -> [PickedElement] {
         let added = new.filter { candidate in
-            !picked.contains { $0.element.isSame(as: candidate.element) || $0.isRow(around: candidate) }
+            !picked.contains { $0.isSame(as: candidate) || $0.isRow(around: candidate) }
         }
         let kept = picked.filter { existing in !added.contains { $0.isRow(around: existing) } }
         return ReadingOrder.sorted(kept + added, by: \.visibleFrame)

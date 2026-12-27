@@ -489,32 +489,44 @@ public final class AnnotationStore: ObservableObject {
     }
 
     private func load() {
-        guard let fileURL, let data = try? Data(contentsOf: fileURL) else { return }
-        do {
-            let saved = try JSONDecoder.loupe.decode(SavedNotes.self, from: data)
-            notesByApp = saved.apps
-        } catch {
-            // Keep the unreadable file aside rather than overwriting it
-            let backup = fileURL.deletingPathExtension().appendingPathExtension("unreadable.json")
-            try? FileManager.default.removeItem(at: backup)
-            try? FileManager.default.moveItem(at: fileURL, to: backup)
-            print("[Loupe] Could not read saved notes, moved aside: \(error)")
-        }
+        guard let fileURL, let saved = JSONFile.read(SavedNotes.self, from: fileURL) else { return }
+        notesByApp = saved.apps
     }
 
     private func save() {
         guard let fileURL else { return }
-        do {
-            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let data = try JSONEncoder.loupe.encode(SavedNotes(version: 1, apps: notesByApp))
-            try data.write(to: fileURL, options: .atomic)
-        } catch {
-            print("[Loupe] Could not save notes: \(error)")
-        }
+        JSONFile.write(SavedNotes(version: 1, apps: notesByApp), to: fileURL)
     }
 }
 
 // MARK: - JSON Coding
+
+/// Loupe's own files in Application Support
+enum JSONFile {
+    /// - Returns: nil when there's no file yet, or it can't be read. One that can't be read is
+    ///   moved aside, so the next save doesn't overwrite it.
+    static func read<Value: Decodable>(_ type: Value.Type, from url: URL) -> Value? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        do {
+            return try JSONDecoder.loupe.decode(type, from: data)
+        } catch {
+            let backup = url.deletingPathExtension().appendingPathExtension("unreadable.json")
+            try? FileManager.default.removeItem(at: backup)
+            try? FileManager.default.moveItem(at: url, to: backup)
+            print("[Loupe] Could not read \(url.lastPathComponent), moved aside: \(error)")
+            return nil
+        }
+    }
+
+    static func write(_ value: some Encodable, to url: URL) {
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try JSONEncoder.loupe.encode(value).write(to: url, options: .atomic)
+        } catch {
+            print("[Loupe] Could not save \(url.lastPathComponent): \(error)")
+        }
+    }
+}
 
 extension JSONEncoder {
     static var loupe: JSONEncoder {

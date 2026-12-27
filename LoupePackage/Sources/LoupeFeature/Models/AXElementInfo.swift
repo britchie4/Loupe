@@ -362,6 +362,20 @@ public struct TargetApp: Identifiable, Hashable {
         hasher.combine(id)
     }
 
+    /// What its notes are kept under, which is the same each time the app runs
+    var notesKey: String { AnnotationStore.appKey(bundleIdentifier: bundleIdentifier, appName: name) }
+
+    /// Whether the app has quit, or is on its way out. macOS brings the next app forward as soon
+    /// as this one starts to go, and says that it quit a little later.
+    var hasQuit: Bool {
+        var info = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.size
+        var query = [CTL_KERN, KERN_PROC, KERN_PROC_PID, id]
+        guard sysctl(&query, u_int(query.count), &info, &size, nil, 0) == 0 else { return false }
+        let process = info.kp_proc
+        return size == 0 || process.p_flag & P_WEXIT != 0 || Int32(process.p_stat) == SZOMB
+    }
+
     /// Whether the app lives only in the menu bar right now. Apps can switch while they run,
     /// for example showing a Dock icon while their Settings window is open.
     public var isMenuBarOnlyNow: Bool {

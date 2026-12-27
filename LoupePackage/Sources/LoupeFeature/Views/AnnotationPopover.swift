@@ -22,6 +22,8 @@ struct NoteElementSummary {
     let details: [(label: String, value: String)]
     /// Every element, when the note is about several
     let elements: [Element]
+    /// The ids of what the note is about, one or several
+    let elementIDs: Set<UUID>
 
     var isGroup: Bool { !elements.isEmpty }
 
@@ -34,6 +36,7 @@ struct NoteElementSummary {
     }
 
     init(elements: [NoteElement], appName: String?) {
+        elementIDs = Set(elements.map(\.id))
         let place = appName.flatMap { $0.isEmpty ? nil : " in \($0)" } ?? ""
         if elements.count > 1 {
             kindLine = "Selected\(place)"
@@ -65,22 +68,31 @@ struct NoteElementSummary {
     }
 }
 
-/// Shared between the note window and its panel controller: whether the user has typed
-/// something unsaved (which makes the window hold on to clicks elsewhere), and the window's size.
+/// Shared between the note window and its panel controller: the note, what the user has typed
+/// (which makes the window hold on to clicks elsewhere), and the window's size.
 @MainActor
 final class NoteWindowState: ObservableObject {
     /// What the note is about, which changes as elements are added and removed
     @Published var summary: NoteElementSummary
-    @Published var hasUnsavedInput = false
-    /// The newest copy of the note on show, sent when it changes outside the window
-    /// (an agent replied or marked it done), so the open window keeps up
-    @Published var latestNote: Annotation?
+    /// The saved note on show, or nil for a new one. Replaced when it changes outside the window
+    /// (an agent replied or marked it done), so the open window keeps up.
+    @Published var note: Annotation?
+    /// What's typed and not saved yet
+    @Published var text: NoteText {
+        didSet { if text != oldValue { onTextChange?() } }
+    }
     /// The note's elements that Loupe can't find on screen right now
     @Published var missingElementIDs: Set<UUID> = []
     var onSizeChange: ((CGSize) -> Void)?
+    var onTextChange: (() -> Void)?
 
-    init(summary: NoteElementSummary) {
+    /// Closing the window would lose something the user typed
+    var hasUnsavedText: Bool { text.isUnsaved(comparedTo: note?.text) }
+
+    init(summary: NoteElementSummary, note: Annotation? = nil, text: NoteText = NoteText()) {
         self.summary = summary
+        self.note = note
+        self.text = text
     }
 }
 
@@ -90,15 +102,10 @@ struct AnnotationPopover: View {
         /// `canPickMore` when elements can be added by ⌘-clicking them in the app
         case new(canPickMore: Bool, onRemoveElement: (UUID) -> Void, onAdd: (String) -> Void)
         case existing(
-            note: Annotation,
             onEdit: (String) -> Annotation?,
             onReply: (String) -> Annotation?,
             onDelete: () -> Void
         )
-    }
-
-    private enum Field: Hashable {
-        case newNote, reply, edit
     }
 
     let mode: Mode
@@ -107,14 +114,9 @@ struct AnnotationPopover: View {
     let onClose: () -> Void
     @ObservedObject var windowState: NoteWindowState
 
-    @State private var note: Annotation?
-    @State private var newText = ""
-    @State private var replyText = ""
-    @State private var editText = ""
-    @State private var isEditing = false
     @State private var showDetails = false
     @State private var threadHeight: CGFloat = 0
-    @FocusState private var focus: Field?
+    @FocusState private var focus: NoteText.Field?
 
     /// Tallest the conversation gets before it scrolls
     private let maxThreadHeight: CGFloat = 340
@@ -126,21 +128,8 @@ struct AnnotationPopover: View {
     static let resizeAnimationDuration: Double = 0.22
 
     private var summary: NoteElementSummary { windowState.summary }
-
-    init(
-        mode: Mode,
-        windowState: NoteWindowState,
-        onPointAtElement: @escaping (UUID?) -> Void = { _ in },
-        onClose: @escaping () -> Void
-    ) {
-        self.mode = mode
-        self.onPointAtElement = onPointAtElement
-        self.windowState = windowState
-        self.onClose = onClose
-        if case .existing(let note, _, _, _) = mode {
-            self._note = State(initialValue: note)
-        }
-    }
+    private var note: Annotation? { windowState.note }
+    private var isEditing: Bool { windowState.text.edit != nil }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -160,7 +149,7 @@ struct AnnotationPopover: View {
                 detailsView
                     .transition(.opacity)
             }
-            if note != nil, let missingText {
+            if let missingText {
                 missingElementNotice(missingText)
                     .transition(.opacity)
             }
@@ -182,12 +171,8 @@ struct AnnotationPopover: View {
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
             windowState.onSizeChange?(size)
         }
-        .onChange(of: newText) { updateUnsavedInput() }
-        .onChange(of: replyText) { updateUnsavedInput() }
-        .onChange(of: editText) { updateUnsavedInput() }
-        .onChange(of: isEditing) { updateUnsavedInput() }
-        .onReceive(windowState.$latestNote) { latest in
-            if let latest, latest != note { note = latest }
+        .onChange(of: focus) {
+            if let focus { windowState.text.field = focus }
         }
         .onReceive(NotificationCenter.default.publisher(for: .loupePopoverReadyForFocus)) { _ in
             let target = initialFocus
@@ -260,12 +245,16 @@ struct AnnotationPopover: View {
     private var missingText: String? {
         let missing = windowState.missingElementIDs.count
         guard missing > 0 else { return nil }
-        if !summary.isGroup {
-            return "Loupe can't find this element on screen right now. Its badge shows where it was last seen."
+        if summary.isGroup, missing < summary.elements.count {
+            return "Loupe can't find \(missing) of these elements on screen right now."
         }
-        return missing == summary.elements.count
-            ? "Loupe can't find these elements on screen right now. The note's badge shows where they were last seen."
-            : "Loupe can't find \(missing) of these elements on screen right now."
+        let what = summary.isGroup ? "these elements" : "this element"
+        let whatNow = if note != nil {
+            summary.isGroup ? "The note's badge shows where they were last seen." : "Its badge shows where it was last seen."
+        } else {
+            canPickMore ? "You can still add the note, or ⌘-click another element." : "You can still add the note."
+        }
+        return "Loupe can't find \(what) on screen right now. \(whatNow)"
     }
 
     /// Shown while Loupe can't find some of what the note is about, for example after an agent
@@ -300,7 +289,7 @@ struct AnnotationPopover: View {
 
     private var newNoteBody: some View {
         VStack(alignment: .leading, spacing: 12) {
-            inputField("What should change?", text: $newText, lines: 3...6)
+            inputField("What should change?", text: $windowState.text.newNote, lines: 3...6)
                 .focused($focus, equals: .newNote)
             HStack {
                 if canPickMore {
@@ -313,10 +302,10 @@ struct AnnotationPopover: View {
                 Button("Cancel") { onClose() }
                     .keyboardShortcut(.cancelAction)
                 Button("Add") {
-                    if case .new(_, _, let onAdd) = mode { onAdd(newText) }
+                    if case .new(_, _, let onAdd) = mode { onAdd(windowState.text.newNote) }
                 }
                 .keyboardShortcut(.defaultAction)
-                .disabled(isBlank(newText))
+                .disabled(windowState.text.newNote.isBlank)
             }
         }
         .padding(14)
@@ -360,15 +349,15 @@ struct AnnotationPopover: View {
         ) {
             if isEditing {
                 VStack(alignment: .trailing, spacing: 8) {
-                    inputField("What should change?", text: $editText, lines: 2...6)
+                    inputField("What should change?", text: editedText, lines: 2...6)
                         .focused($focus, equals: .edit)
                     HStack(spacing: 8) {
-                        Button("Cancel") { isEditing = false }
+                        Button("Cancel") { windowState.text.edit = nil }
                             .controlSize(.small)
                         Button("Save") { saveEdit() }
                             .controlSize(.small)
                             .keyboardShortcut(.defaultAction)
-                            .disabled(isBlank(editText))
+                            .disabled(editedText.wrappedValue.isBlank)
                     }
                 }
             } else {
@@ -391,10 +380,10 @@ struct AnnotationPopover: View {
         }
 
         return HStack(alignment: .bottom, spacing: 8) {
-            inputField(placeholder, text: $replyText, lines: 1...5)
+            inputField(placeholder, text: $windowState.text.reply, lines: 1...5)
                 .focused($focus, equals: .reply)
             let send = Button(isClosed ? "Reopen" : "Send") { sendReply() }
-                .disabled(isBlank(replyText))
+                .disabled(windowState.text.reply.isBlank)
             if isEditing {
                 send
             } else {
@@ -408,7 +397,7 @@ struct AnnotationPopover: View {
     private var footer: some View {
         HStack {
             Button("Delete note", role: .destructive) {
-                if case .existing(_, _, _, let onDelete) = mode { onDelete() }
+                if case .existing(_, _, let onDelete) = mode { onDelete() }
             }
             .buttonStyle(.plain)
             .foregroundStyle(.red.opacity(0.85))
@@ -441,37 +430,38 @@ struct AnnotationPopover: View {
 
     // MARK: Actions
 
-    private var initialFocus: Field? {
+    private var initialFocus: NoteText.Field? {
+        // Back in the box where something was left half-written
+        if windowState.hasUnsavedText, let field = windowState.text.field { return field }
         guard let note else { return .newNote }
         return NoteAttention(note: note).focusesReply ? .reply : nil
     }
 
+    private var editedText: Binding<String> {
+        Binding(
+            get: { windowState.text.edit ?? "" },
+            // The box can still report its text as it goes away, which shouldn't bring it back
+            set: { if isEditing { windowState.text.edit = $0 } }
+        )
+    }
+
     private func startEditing(_ note: Annotation) {
-        editText = note.text
-        isEditing = true
+        windowState.text.edit = note.text
         DispatchQueue.main.async { focus = .edit }
     }
 
     private func saveEdit() {
-        guard case .existing(_, let onEdit, _, _) = mode, !isBlank(editText) else { return }
-        if let updated = onEdit(editText) { note = updated }
-        isEditing = false
+        guard case .existing(let onEdit, _, _) = mode, let text = windowState.text.edit, !text.isBlank else { return }
+        if let updated = onEdit(text) { windowState.note = updated }
+        windowState.text.edit = nil
     }
 
     private func sendReply() {
-        guard case .existing(_, _, let onReply, _) = mode, !isBlank(replyText) else { return }
-        if let updated = onReply(replyText) { note = updated }
-        replyText = ""
+        let text = windowState.text.reply
+        guard case .existing(_, let onReply, _) = mode, !text.isBlank else { return }
+        if let updated = onReply(text) { windowState.note = updated }
+        windowState.text.reply = ""
         focus = .reply
-    }
-
-    private func updateUnsavedInput() {
-        let editing = isEditing && editText != (note?.text ?? "")
-        windowState.hasUnsavedInput = !isBlank(newText) || !isBlank(replyText) || editing
-    }
-
-    private func isBlank(_ text: String) -> Bool {
-        text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 }
 
@@ -578,8 +568,24 @@ extension View {
 
 /// Custom NSPanel subclass for popover-style presentation without a caret
 private class PopoverPanel: NSPanel {
+    /// Called the first time typing goes to the window
+    var onFirstKey: (() -> Void)?
+    /// Called when typing goes to another window
+    var onLostKey: (() -> Void)?
+
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    override func becomeKey() {
+        super.becomeKey()
+        onFirstKey?()
+        onFirstKey = nil
+    }
+
+    override func resignKey() {
+        super.resignKey()
+        onLostKey?()
+    }
 
     override func cancelOperation(_ sender: Any?) {
         // Handle Escape key
@@ -606,11 +612,11 @@ private class FirstMouseView: NSView {
 /// Controller for managing the annotation popover presentation using a borderless panel
 @MainActor
 final class AnnotationPopoverController {
-    private var panel: NSPanel?
+    private var panel: PopoverPanel?
     private var clickMonitor: Any?
     private var keyMonitor: Any?
     private var onDismissCallback: (() -> Void)?
-    /// Unsaved typing and size reports from the open note window
+    /// What's in the open note window, and its size
     private var windowState: NoteWindowState?
     /// Whether the cursor goes into a text box when the window opens
     private var focusesOnOpen = true
@@ -624,11 +630,11 @@ final class AnnotationPopoverController {
     private var wiggleTask: Task<Void, Never>?
     /// Where the window sits when it isn't shaking
     private var restingX: CGFloat?
-    private let inspectedApp: pid_t
+    private var inspectedApp: pid_t
     /// The saved note the open window is showing; nil for a new note or when nothing is open
-    private var shownNoteID: UUID?
+    private(set) var shownNoteID: UUID?
     /// The open window is for a new note that can take more elements
-    private var takesMoreElements = false
+    private(set) var takesMoreElements = false
     /// Elements can be added to the note right now
     var canPickMore: Bool { takesMoreElements && !isSetAside }
     /// The window is out of sight while the person uses another app, with everything in it kept
@@ -637,6 +643,11 @@ final class AnnotationPopoverController {
     /// Asked about a ⌘-click or ⇧-click that went to another app: whether it was meant for the
     /// note, given where it was on screen
     var takesMissedPick: ((NSPoint) -> Bool)?
+    /// Called when something is typed, and when the window closes
+    var onTextChange: (() -> Void)?
+
+    /// What's typed in the open note, if closing it would lose something
+    var unsavedText: NoteText? { windowState.flatMap { $0.hasUnsavedText ? $0.text : nil } }
 
     /// - Parameter inspectedApp: The process ID of the app the notes are about
     init(inspectedApp: pid_t) {
@@ -657,6 +668,8 @@ final class AnnotationPopoverController {
     ///   - preferredEdge: Which edge of the element to attach the window to
     ///   - summary: What to show about the elements
     ///   - canPickMore: Whether more elements can be added while the note is written
+    ///   - unfinished: What was typed before, for a note that was left half-written. The window
+    ///     then starts out set aside, and `bringBack()` shows it.
     ///   - onRemoveElement: Called when the user takes one of several elements off the note
     ///   - onPointAtElement: Called when the pointer is over an element's name, or leaves it (nil)
     ///   - onAdd: Called with the note's text when the user adds it
@@ -666,6 +679,7 @@ final class AnnotationPopoverController {
         preferredEdge: NSRectEdge,
         summary: NoteElementSummary,
         canPickMore: Bool = false,
+        unfinished: NoteText? = nil,
         onRemoveElement: @escaping (UUID) -> Void = { _ in },
         onPointAtElement: @escaping (UUID?) -> Void = { _ in },
         onAdd: @escaping (String) -> Void,
@@ -674,7 +688,8 @@ final class AnnotationPopoverController {
         present(
             forElementFrame: elementFrame,
             preferredEdge: preferredEdge,
-            summary: summary,
+            state: NoteWindowState(summary: summary, text: unfinished ?? NoteText()),
+            isUnfinished: unfinished != nil,
             focusesOnOpen: true,
             onPointAtElement: onPointAtElement,
             onDismiss: onDismiss
@@ -696,6 +711,8 @@ final class AnnotationPopoverController {
 
     /// Show a saved note as a conversation the user can reply to, edit, or delete
     /// - Parameters:
+    ///   - unfinished: A reply or an edit that was left half-written. The window then starts out
+    ///     set aside, and `bringBack()` shows it.
     ///   - onPointAtElement: Called when the pointer is over an element's name, or leaves it (nil)
     ///   - onEdit: Saves new text for the user's note and returns the updated note
     ///   - onReply: Adds the user's reply and returns the updated note
@@ -705,6 +722,7 @@ final class AnnotationPopoverController {
         forElementFrame elementFrame: NSRect,
         preferredEdge: NSRectEdge,
         summary: NoteElementSummary,
+        unfinished: NoteText? = nil,
         onPointAtElement: @escaping (UUID?) -> Void = { _ in },
         onEdit: @escaping (String) -> Annotation?,
         onReply: @escaping (String) -> Annotation?,
@@ -714,13 +732,13 @@ final class AnnotationPopoverController {
         present(
             forElementFrame: elementFrame,
             preferredEdge: preferredEdge,
-            summary: summary,
-            focusesOnOpen: NoteAttention(note: note).focusesReply,
+            state: NoteWindowState(summary: summary, note: note, text: unfinished ?? NoteText()),
+            isUnfinished: unfinished != nil,
+            focusesOnOpen: unfinished != nil || NoteAttention(note: note).focusesReply,
             onPointAtElement: onPointAtElement,
             onDismiss: onDismiss
         ) { [weak self] in
             .existing(
-                note: note,
                 onEdit: onEdit,
                 onReply: onReply,
                 onDelete: {
@@ -740,11 +758,11 @@ final class AnnotationPopoverController {
     var isOpen: Bool { panel != nil }
 
     /// Tell the open note window which of its elements Loupe can't find
-    /// - Parameter missingIDs: Every element with a note that can't be found right now. A note's
-    ///   first element goes by the note's id.
+    /// - Parameter missingIDs: Every element with a note that can't be found right now, and any
+    ///   on the note being written. A note's first element goes by the note's id.
     func elementsMissingDidChange(_ missingIDs: Set<UUID>) {
-        guard let id = shownNoteID, let windowState else { return }
-        let missing = missingIDs.intersection([id] + windowState.summary.elements.map(\.id))
+        guard let windowState else { return }
+        let missing = missingIDs.intersection(windowState.summary.elementIDs)
         guard windowState.missingElementIDs != missing else { return }
         withAnimation(.smooth(duration: AnnotationPopover.resizeAnimationDuration)) {
             windowState.missingElementIDs = missing
@@ -756,14 +774,16 @@ final class AnnotationPopoverController {
     func notesDidChange(_ notes: [Annotation]) {
         guard let id = shownNoteID else { return }
         if let note = notes.first(where: { $0.id == id }) {
-            windowState?.latestNote = note
+            if windowState?.note != note { windowState?.note = note }
         } else {
             dismiss()
         }
     }
 
     /// Build the note window's panel
-    static func makePanel(contentRect: NSRect) -> NSPanel {
+    static func makePanel(contentRect: NSRect) -> NSPanel { makePopoverPanel(contentRect: contentRect) }
+
+    private static func makePopoverPanel(contentRect: NSRect) -> PopoverPanel {
         // .nonactivatingPanel lets the panel become key (accept keyboard input) without
         // requiring the app to be active. This is critical because the overlay window's
         // click monitor consumes mouse events before they reach the window, so macOS
@@ -793,7 +813,8 @@ final class AnnotationPopoverController {
     private func present(
         forElementFrame elementFrame: NSRect,
         preferredEdge: NSRectEdge,
-        summary: NoteElementSummary,
+        state: NoteWindowState,
+        isUnfinished: Bool,
         focusesOnOpen: Bool,
         onPointAtElement: @escaping (UUID?) -> Void,
         onDismiss: (() -> Void)?,
@@ -809,7 +830,6 @@ final class AnnotationPopoverController {
         // covering all screens causes WindowServer hangs. The modal behavior (wiggle on
         // click-outside, Escape to dismiss) works without the visual dim effect.
 
-        let state = NoteWindowState(summary: summary)
         lastContentSize = nil
         state.onSizeChange = { [weak self] size in
             self?.lastContentSize = size
@@ -821,16 +841,17 @@ final class AnnotationPopoverController {
                 self.resizePanel(toFit: latest)
             }
         }
+        state.onTextChange = { [weak self] in self?.onTextChange?() }
         self.windowState = state
 
         // Create the SwiftUI content
         let content = AnnotationPopover(
             mode: makeMode(),
-            windowState: state,
             onPointAtElement: onPointAtElement,
             onClose: { [weak self] in
                 self?.dismiss()
-            }
+            },
+            windowState: state
         )
 
         // Create the hosting controller. It doesn't size the window itself (sizingOptions = []):
@@ -851,7 +872,11 @@ final class AnnotationPopoverController {
             preferredEdge: preferredEdge
         )
 
-        let panel = Self.makePanel(contentRect: NSRect(origin: panelOrigin, size: contentSize))
+        let panel = Self.makePopoverPanel(contentRect: NSRect(origin: panelOrigin, size: contentSize))
+        panel.onLostKey = { [weak self] in
+            // Once the window is done giving it up
+            DispatchQueue.main.async { self?.keyboard?.noteLostKeyboard() }
+        }
 
         // Wrap the hosting view in a FirstMouseView to ensure clicks work immediately
         let hostingView = hostingController.view
@@ -907,6 +932,14 @@ final class AnnotationPopoverController {
             if let size = self?.lastContentSize { self?.resizePanel(toFit: size) }
         }
 
+        if isUnfinished {
+            // Out of sight until the person is back at the app, like any note that was set aside
+            isSetAside = true
+            panel.onFirstKey = { [weak self] in self?.focusTextField() }
+            installClickOutsideMonitor()
+            return
+        }
+
         // Activate app and show the panel
         // Note: activateIgnoringOtherApps is a no-op on macOS 14+, so we use the
         // standard activate(). The polling loop handles the case where activation
@@ -919,14 +952,16 @@ final class AnnotationPopoverController {
         // multiple run loop cycles — especially on the first app switch.
         awaitActivationAndFocus()
 
-        // Fade in
+        fadeIn(panel)
+        startWatching()
+    }
+
+    private func fadeIn(_ panel: NSPanel) {
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.15
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             panel.animator().alphaValue = 1.0
         }
-
-        startWatching()
     }
 
     /// Poll until the panel is key, then assign focus.
@@ -979,9 +1014,11 @@ final class AnnotationPopoverController {
         // A saved note that isn't waiting on an answer opens for reading: no cursor.
         if !focusesOnOpen {
             panel.makeFirstResponder(nil)
-        } else if let contentView = panel.contentView,
-           let textField = Self.findEditableTextField(in: contentView) {
+        } else if let textField = textFieldToFocus {
             panel.makeFirstResponder(textField)
+            // A text box selects everything in it when the cursor arrives, so the next key would
+            // replace a note that was left half-written
+            (textField.currentEditor() as? NSTextView)?.moveToEndOfDocument(nil)
         } else if let hostingView = panel.contentView?.subviews.first {
             // Fallback: target the hosting view if we can't find the text field
             panel.makeFirstResponder(hostingView)
@@ -994,17 +1031,22 @@ final class AnnotationPopoverController {
         }
     }
 
-    /// Recursively search the view hierarchy for an editable NSTextField
-    private static func findEditableTextField(in view: NSView) -> NSTextField? {
-        for subview in view.subviews {
-            if let textField = subview as? NSTextField, textField.isEditable {
-                return textField
-            }
-            if let found = findEditableTextField(in: subview) {
-                return found
-            }
+    /// The text box the cursor goes into. There are two while the text of a saved note is being
+    /// changed: that one, and the reply below it.
+    private var textFieldToFocus: NSTextField? {
+        guard let contentView = panel?.contentView else { return nil }
+        let fromTheTop = Self.editableTextFields(in: contentView).sorted { first, second in
+            first.convert(first.bounds, to: nil).maxY > second.convert(second.bounds, to: nil).maxY
         }
-        return nil
+        return windowState?.text.field == .reply ? fromTheTop.last : fromTheTop.first
+    }
+
+    /// Every editable NSTextField in the view hierarchy
+    private static func editableTextFields(in view: NSView) -> [NSTextField] {
+        view.subviews.flatMap { subview -> [NSTextField] in
+            if let textField = subview as? NSTextField, textField.isEditable { return [textField] }
+            return editableTextFields(in: subview)
+        }
     }
 
     /// Calculate where to position the panel origin based on the element frame and preferred edge
@@ -1112,6 +1154,16 @@ final class AnnotationPopoverController {
         }
     }
 
+    /// Put the open note beside what it's about again, now that it's somewhere else
+    /// - Parameters: The same as for `showNewNote`
+    func move(besideElementFrame elementFrame: NSRect, preferredEdge: NSRectEdge) {
+        guard let panel else { return }
+        stopWiggling()
+        panel.setFrameOrigin(calculatePanelOrigin(
+            elementFrame: elementFrame, contentSize: panel.frame.size, preferredEdge: preferredEdge
+        ))
+    }
+
     /// Move a window just far enough that all of it shows. The top left wins if it doesn't fit.
     nonisolated static func moved(_ frame: NSRect, onto visible: NSRect) -> NSRect {
         var frame = frame
@@ -1127,7 +1179,7 @@ final class AnnotationPopoverController {
     /// Make way for another app. A note with something unsaved in it goes out of sight until
     /// `bringBack()`. Any other closes, since there's nothing to lose.
     func setAside() {
-        guard let panel, windowState?.hasUnsavedInput == true else {
+        guard let panel, unsavedText != nil else {
             dismiss(animated: false)
             return
         }
@@ -1152,6 +1204,26 @@ final class AnnotationPopoverController {
         installKeyboardMonitor()
         panel.orderFrontRegardless()
         keyboard?.noteCameBack()
+        // Not shown before when Loupe opened it again
+        if panel.alphaValue < 1 { fadeIn(panel) }
+    }
+
+    /// The inspected app quit while the note is open, so whichever app macOS brought forward has
+    /// the keyboard now. Loupe comes to the front instead, and typing goes on where it was.
+    func keepWriting() {
+        guard panel != nil, !isSetAside else { return }
+        keyboard?.appDidQuit()
+    }
+
+    /// Loupe is still on its way to the front
+    var isTakingAppsPlace: Bool { !isSetAside && keyboard?.isTakingAppsPlace ?? false }
+
+    /// The inspected app was started again while the note is open. It takes the keyboard as it
+    /// opens, but the person may be in the middle of a word.
+    /// - Parameter cameForward: It came to the front just now
+    func appDidReturn(as app: pid_t, cameForward: Bool = false) {
+        inspectedApp = app
+        keyboard?.appIsOpening(as: app, cameForward: cameForward)
     }
 
     // MARK: Clicks and keys
@@ -1165,8 +1237,6 @@ final class AnnotationPopoverController {
     private func stopWatching() {
         removeClickOutsideMonitor()
         removeKeyboardMonitor()
-        keyboard?.stop()
-        keyboard = nil
         stopWiggling()
     }
 
@@ -1212,7 +1282,7 @@ final class AnnotationPopoverController {
     func dismissUnlessTyping() {
         // Reading a note (nothing typed yet): a click elsewhere just closes it,
         // like a standard macOS popover.
-        guard windowState?.hasUnsavedInput == true else {
+        guard unsavedText != nil else {
             dismiss()
             return
         }
@@ -1239,6 +1309,8 @@ final class AnnotationPopoverController {
             NSEvent.removeMonitor(monitor)
             clickMonitor = nil
         }
+        keyboard?.noteIsClosing()
+        keyboard = nil
     }
 
     /// Install keyboard event monitor for Escape key
@@ -1301,8 +1373,12 @@ final class AnnotationPopoverController {
     /// - Parameter animated: Whether to animate the dismissal. Use `false` when replacing with a new popover.
     func dismiss(animated: Bool = true) {
         stopWatching()
-        windowState?.onSizeChange = nil
-        windowState = nil
+        if let windowState {
+            windowState.onSizeChange = nil
+            windowState.onTextChange = nil
+            self.windowState = nil
+            onTextChange?()
+        }
         shownNoteID = nil
         takesMoreElements = false
         isSetAside = false

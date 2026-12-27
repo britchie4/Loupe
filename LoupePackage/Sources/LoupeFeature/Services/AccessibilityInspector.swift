@@ -134,9 +134,10 @@ public final class AccessibilityInspector {
                 .flatMap { reader.mainWindow(of: $0.element) }
                 .flatMap { reader.string($0, kAXTitleAttribute) }
             for item in picked {
+                guard let element = item.element?.element else { continue }
                 // The hover already read everything else about an element that was clicked
-                let info = item.info ?? reader.info(for: item.element.element)
-                let attributes = reader.allAttributes(of: item.element.element)
+                let info = item.info ?? reader.info(for: element)
+                let attributes = reader.allAttributes(of: element)
                 guard reader.stop == nil else { break }
                 if let info { details.elements[item.id] = NoteElement(info, id: item.id, allAttributes: attributes) }
             }
