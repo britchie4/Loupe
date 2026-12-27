@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 /// How the app picker orders and searches the open apps
 enum AppListOrdering {
@@ -38,4 +38,30 @@ enum AppListOrdering {
     static func noting(_ id: pid_t, in recentIDs: [pid_t], limit: Int = 30) -> [pid_t] {
         Array(([id] + recentIDs.filter { $0 != id }).prefix(limit))
     }
+}
+
+/// What macOS's list of running apps shows: an app opened, or one quit
+enum RunningAppChange: Sendable {
+    case opened(pid_t, notesKey: String)
+    /// Which one isn't certain: macOS may have let go of its process ID already
+    case quit
+
+    /// Whether Loupe still has to catch up with this: the app it works with has opened and isn't
+    /// selected, or has quit without Loupe knowing.
+    /// - Parameters:
+    ///   - isListed: The selected app is in the list
+    ///   - isGone: Loupe knows that the selected app has quit. It stays selected while a
+    ///     half-written note waits for it.
+    ///   - remembered: The app Loupe picks up again when it opens, while none is selected
+    func isMissed(selected: TargetApp?, isListed: Bool, isGone: Bool, remembered: String?) -> Bool {
+        switch self {
+        case .opened(let pid, let notesKey): pid != selected?.id && notesKey == (selected?.notesKey ?? remembered)
+        case .quit: selected != nil && !isListed && !isGone
+        }
+    }
+}
+
+extension NSRunningApplication {
+    /// What notes about the app are kept under
+    var notesKey: String { AnnotationStore.appKey(bundleIdentifier: bundleIdentifier, appName: localizedName ?? "Unknown") }
 }

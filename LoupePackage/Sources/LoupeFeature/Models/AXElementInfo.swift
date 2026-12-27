@@ -376,6 +376,9 @@ public struct TargetApp: Identifiable, Hashable {
         return size == 0 || process.p_flag & P_WEXIT != 0 || Int32(process.p_stat) == SZOMB
     }
 
+    /// Whether macOS still has the app in its list of running apps
+    var isListed: Bool { NSRunningApplication(processIdentifier: id) != nil }
+
     /// Whether the app lives only in the menu bar right now. Apps can switch while they run,
     /// for example showing a Dock icon while their Settings window is open.
     public var isMenuBarOnlyNow: Bool {

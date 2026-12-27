@@ -368,6 +368,47 @@ public final class AppCoordinator {
                 self.publishAppList()
             }
         })
+        // macOS doesn't announce an app without a Dock icon, such as a menu bar app. Only the list
+        // of running apps shows that it opened or quit.
+        workspaceObservers.append(NSWorkspace.shared.observe(\.runningApplications, options: [.old, .new]) { [weak self] _, change in
+            let changes = (change.oldValue ?? []).map { _ in RunningAppChange.quit }
+                + (change.newValue ?? []).map { RunningAppChange.opened($0.processIdentifier, notesKey: $0.notesKey) }
+            MainActor.assumeIsolated { changes.forEach { self?.catchUp(with: $0) } }
+        })
+    }
+
+    /// Follow the app Loupe works with when it opened or quit and macOS doesn't announce it
+    private func catchUp(with change: RunningAppChange) {
+        Task { [weak self] in
+            // macOS announces an app when it has finished opening, if it's going to. A few apps
+            // never say that they have, so there's an end to the waiting.
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, self.hasMissed(change) else { return }
+                if !self.isAppOpening { break }
+            }
+            self?.refreshApps()
+        }
+    }
+
+    private func hasMissed(_ change: RunningAppChange) -> Bool {
+        change.isMissed(
+            selected: selectedApp,
+            isListed: selectedApp?.isListed ?? false,
+            isGone: overlayController?.isAppGone ?? false,
+            remembered: rememberedAppKey
+        )
+    }
+
+    /// Whether the app Loupe works with, or picks up when it opens, is opening and not ready yet
+    private var isAppOpening: Bool {
+        let key = selectedApp?.notesKey ?? rememberedAppKey
+        return NSWorkspace.shared.runningApplications.contains { !$0.isFinishedLaunching && $0.notesKey == key }
+    }
+
+    /// The app Loupe picks up again when it opens, while none is selected
+    private var rememberedAppKey: String? {
+        UserDefaults.standard.string(forKey: DefaultsKeys.lastSelectedAppBundleID)
     }
 
     // MARK: - App Lifecycle (called from AppDelegate)

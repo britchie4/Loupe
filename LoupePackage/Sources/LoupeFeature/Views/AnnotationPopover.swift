@@ -83,6 +83,11 @@ final class NoteWindowState: ObservableObject {
     }
     /// The note's elements that Loupe can't find on screen right now
     @Published var missingElementIDs: Set<UUID> = []
+    /// Which edge of the window stays where it is while the note gets taller or shorter: the
+    /// bottom one, or the top one
+    @Published var keepsBottomEdge = false
+    /// The note is on its way to a new height until then
+    private(set) var resizeEnd = Date.distantPast
     var onSizeChange: ((CGSize) -> Void)?
     var onTextChange: (() -> Void)?
 
@@ -93,6 +98,12 @@ final class NoteWindowState: ObservableObject {
         self.summary = summary
         self.note = note
         self.text = text
+    }
+
+    /// Make a change that can make the note taller or shorter, and let it get there smoothly
+    func resizeSmoothly(_ change: () -> Void) {
+        resizeEnd = Date(timeIntervalSinceNow: AnnotationPopover.resizeAnimationDuration)
+        withAnimation(.smooth(duration: AnnotationPopover.resizeAnimationDuration), change)
     }
 }
 
@@ -171,6 +182,10 @@ struct AnnotationPopover: View {
         .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
             windowState.onSizeChange?(size)
         }
+        // The window gets its new height at once, and the note gets there smoothly. Until then
+        // the note stays at the edge of the window that doesn't move. (Left alone, SwiftUI puts
+        // it in the middle, so it jumped by half the difference and slid back.)
+        .frame(minHeight: 0, maxHeight: .infinity, alignment: windowState.keepsBottomEdge ? .bottom : .top)
         .onChange(of: focus) {
             if let focus { windowState.text.field = focus }
         }
@@ -210,7 +225,7 @@ struct AnnotationPopover: View {
                 StatusLabel(attention: attention)
             }
             Button {
-                withAnimation(.smooth(duration: Self.resizeAnimationDuration)) { showDetails.toggle() }
+                windowState.resizeSmoothly { showDetails.toggle() }
             } label: {
                 Image(systemName: showDetails ? "info.circle.fill" : "info.circle")
                     .foregroundStyle(.secondary)
@@ -307,6 +322,8 @@ struct AnnotationPopover: View {
                 .keyboardShortcut(.defaultAction)
                 .disabled(windowState.text.newNote.isBlank)
             }
+            // While the note grows, the hint's new words would already show where they end up
+            .geometryGroup()
         }
         .padding(14)
     }
@@ -567,24 +584,34 @@ extension View {
 // MARK: - Popover Panel
 
 /// Custom NSPanel subclass for popover-style presentation without a caret
-private class PopoverPanel: NSPanel {
+final class PopoverPanel: NSPanel {
     /// Called the first time typing goes to the window
     var onFirstKey: (() -> Void)?
     /// Called when typing goes to another window
     var onLostKey: (() -> Void)?
+    /// Called after every event the app handles, such as a key press, before the screen is drawn
+    var onUpdate: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     override func becomeKey() {
         super.becomeKey()
-        onFirstKey?()
+        // Cleared first, because it can ask for the keyboard again. The window doesn't get it while
+        // the Mac is locked, and then this would go round and round until Loupe crashes.
+        let action = onFirstKey
         onFirstKey = nil
+        action?()
     }
 
     override func resignKey() {
         super.resignKey()
         onLostKey?()
+    }
+
+    override func update() {
+        super.update()
+        onUpdate?()
     }
 
     override func cancelOperation(_ sender: Any?) {
@@ -632,6 +659,9 @@ final class AnnotationPopoverController {
     private var restingX: CGFloat?
     /// Which side of what the note is about the window is on
     private var edge = NSRectEdge.maxX
+    /// Hold the content to the top or the bottom of the window. One of them is on.
+    private var topPin: NSLayoutConstraint?
+    private var bottomPin: NSLayoutConstraint?
     private var inspectedApp: pid_t
     /// The saved note the open window is showing; nil for a new note or when nothing is open
     private(set) var shownNoteID: UUID?
@@ -706,9 +736,8 @@ final class AnnotationPopoverController {
 
     /// Show what the new note is about after elements were added or removed
     func elementsDidChange(_ summary: NoteElementSummary) {
-        withAnimation(.smooth(duration: AnnotationPopover.resizeAnimationDuration)) {
-            windowState?.summary = summary
-        }
+        windowState?.resizeSmoothly { windowState?.summary = summary }
+        fitWindow()
     }
 
     /// Show a saved note as a conversation the user can reply to, edit, or delete
@@ -766,9 +795,8 @@ final class AnnotationPopoverController {
         guard let windowState else { return }
         let missing = missingIDs.intersection(windowState.summary.elementIDs)
         guard windowState.missingElementIDs != missing else { return }
-        withAnimation(.smooth(duration: AnnotationPopover.resizeAnimationDuration)) {
-            windowState.missingElementIDs = missing
-        }
+        windowState.resizeSmoothly { windowState.missingElementIDs = missing }
+        fitWindow()
     }
 
     /// Bring the open note window up to date after notes changed outside it, for example
@@ -776,7 +804,9 @@ final class AnnotationPopoverController {
     func notesDidChange(_ notes: [Annotation]) {
         guard let id = shownNoteID else { return }
         if let note = notes.first(where: { $0.id == id }) {
-            if windowState?.note != note { windowState?.note = note }
+            guard windowState?.note != note else { return }
+            windowState?.note = note
+            fitWindow()
         } else {
             dismiss()
         }
@@ -834,8 +864,11 @@ final class AnnotationPopoverController {
         // click-outside, Escape to dismiss) works without the visual dim effect.
 
         lastContentSize = nil
+        state.keepsBottomEdge = preferredEdge == .minY
         state.onSizeChange = { [weak self] size in
             self?.lastContentSize = size
+            // Before it's drawn, so it doesn't jump there
+            self?.holdToStillEdge(toFit: size)
             // Resize after the current layout pass. Resizing the window in the middle of
             // SwiftUI's layout makes AppKit apply the size change twice, which leaves the
             // content taller than the window and the note's top cropped.
@@ -857,15 +890,13 @@ final class AnnotationPopoverController {
             windowState: state
         )
 
-        // Create the hosting controller. It doesn't size the window itself (sizingOptions = []):
-        // the window is sized here from the content's measured size and kept in step by
-        // resizePanel, and the hosting view simply fills the window.
-        let hostingController = NSHostingController(rootView: content)
-        // The hosting view takes the content's own height and hangs from the top of the window,
-        // so when the content grows or shrinks it never shifts while the window catches up.
+        // The hosting view takes the content's own height and hangs from the top of the window, or
+        // stands on the bottom, whichever stays put. So when the content grows or shrinks it never
+        // shifts while the window catches up.
         // (The window itself is sized by resizePanel; the hosting view doesn't resize it.)
+        let hostingController = NSHostingController(rootView: content)
         hostingController.sizingOptions = [.intrinsicContentSize]
-        let measured = hostingController.sizeThatFits(in: NSSize(width: 340, height: 10_000))
+        let measured = hostingController.view.intrinsicContentSize
         let contentSize = NSSize(width: ceil(measured.width), height: ceil(measured.height))
 
         // Calculate panel position based on preferred edge and element frame
@@ -881,16 +912,18 @@ final class AnnotationPopoverController {
             DispatchQueue.main.async { self?.keyboard?.noteLostKeyboard() }
         }
 
+        panel.onUpdate = { [weak self] in self?.fitWindow() }
+
         // Wrap the hosting view in a FirstMouseView to ensure clicks work immediately
         let hostingView = hostingController.view
         let firstMouseContainer = FirstMouseView()
         firstMouseContainer.wantsLayer = true
         firstMouseContainer.addSubview(hostingView)
         hostingView.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: firstMouseContainer.leadingAnchor),
-            hostingView.topAnchor.constraint(equalTo: firstMouseContainer.topAnchor)
-        ])
+        hostingView.leadingAnchor.constraint(equalTo: firstMouseContainer.leadingAnchor).isActive = true
+        topPin = hostingView.topAnchor.constraint(equalTo: firstMouseContainer.topAnchor)
+        bottomPin = hostingView.bottomAnchor.constraint(equalTo: firstMouseContainer.bottomAnchor)
+        hold(toBottomEdge: state.keepsBottomEdge)
 
         // The container stays the window's content view (so the window keeps it at the window's
         // size) and the hosting view is pinned inside it. Setting contentViewController here
@@ -1130,20 +1163,30 @@ final class AnnotationPopoverController {
         return origin
     }
 
+    /// Lay the note out and give the window its size right away. When that waits until the screen
+    /// is drawn, the window follows a frame later, and for that frame it cuts the note off.
+    private func fitWindow() {
+        hostingController?.view.layoutSubtreeIfNeeded()
+        if let lastContentSize { resizePanel(toFit: lastContentSize) }
+    }
+
     /// Resize the panel when its content grows or shrinks (a reply is added, the reply box
     /// gets taller, details open, or the conversation has just been measured), keeping the
     /// panel on screen.
     private func resizePanel(toFit size: CGSize) {
-        guard let panel, size.width > 0, size.height > 0 else { return }
-        let current = panel.frame
-        let newSize = NSSize(width: ceil(size.width), height: ceil(size.height))
-        guard abs(current.width - newSize.width) > 0.5 || abs(current.height - newSize.height) > 0.5 else { return }
-
-        var frame = Self.resized(current, to: newSize, on: edge)
-        if let screen = panel.screen ?? NSScreen.screen(containing: current) ?? NSScreen.primaryScreen {
-            frame = Self.moved(frame, onto: screen.visibleFrame)
+        guard let panel, let windowState, let resize = resize(toFit: size) else { return }
+        // A note that's getting shorter smoothly is still taller than that for a moment, and the
+        // window would cut it off
+        let timeLeft = windowState.resizeEnd.timeIntervalSinceNow + Self.settleTime
+        if resize.frame.height < panel.frame.height, timeLeft > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + timeLeft) { [weak self] in
+                guard let self, self.windowState === windowState, let latest = self.lastContentSize else { return }
+                self.resizePanel(toFit: latest)
+            }
+            return
         }
-        panel.setFrame(frame, display: true)
+        hold(toBottomEdge: resize.keepsBottomEdge)
+        panel.setFrame(resize.frame, display: true)
         // The panel is transparent around the glass, so its shadow is traced from what's drawn.
         // Recompute it after resizing, or the old outline lingers behind the window, and again
         // once the content has finished animating to its new size.
@@ -1153,15 +1196,64 @@ final class AnnotationPopoverController {
         }
     }
 
-    /// The window at its new size. The top stays in place, except above what the note is about:
-    /// there the window grows upward, or it would cover that and the note's number.
-    nonisolated static func resized(_ frame: NSRect, to size: NSSize, on edge: NSRectEdge) -> NSRect {
-        NSRect(
-            x: frame.minX,
-            y: edge == .minY ? frame.minY : frame.maxY - size.height,
-            width: size.width,
-            height: size.height
+    /// How long after a smooth change of height ends it's safe to say that nothing moves anymore
+    private static let settleTime: TimeInterval = 0.08
+
+    /// Where the window goes when its content changes size, or nil if it's the right size already
+    private func resize(toFit size: CGSize) -> (frame: NSRect, keepsBottomEdge: Bool)? {
+        guard let panel, let windowState, size.width > 0, size.height > 0 else { return nil }
+        let current = panel.frame
+        let newSize = NSSize(width: ceil(size.width), height: ceil(size.height))
+        guard abs(current.width - newSize.width) > 0.5 || abs(current.height - newSize.height) > 0.5 else { return nil }
+        let screen = panel.screen ?? NSScreen.screen(containing: current) ?? NSScreen.primaryScreen
+        return Self.resized(
+            current, to: newSize, on: edge, keepsBottomEdge: windowState.keepsBottomEdge, in: screen?.visibleFrame ?? .infinite
         )
+    }
+
+    /// Hold the note to the edge of the window that stays put as it gets this size
+    private func holdToStillEdge(toFit size: CGSize) {
+        guard let resize = resize(toFit: size) else { return }
+        hold(toBottomEdge: resize.keepsBottomEdge)
+    }
+
+    private func hold(toBottomEdge isBottom: Bool) {
+        guard let windowState else { return }
+        if windowState.keepsBottomEdge != isBottom {
+            // The note may be on its way to a new height already, and this is part of that
+            let isResizing = windowState.resizeEnd > Date()
+            withAnimation(isResizing ? .smooth(duration: AnnotationPopover.resizeAnimationDuration) : nil) {
+                windowState.keepsBottomEdge = isBottom
+            }
+        }
+        (isBottom ? topPin : bottomPin)?.isActive = false
+        (isBottom ? bottomPin : topPin)?.isActive = true
+    }
+
+    /// The window at its new size, and which of its edges stays put meanwhile.
+    ///
+    /// Above what the note is about it grows upward, and below it downward, or it would cover that
+    /// and the note's number. Beside it, it grows downward, or upward when there isn't enough room
+    /// below, and gets shorter the way it got taller. So opening and closing something leaves it
+    /// where it was.
+    /// - Parameters:
+    ///   - keepsBottomEdge: Which edge stayed put the last time
+    ///   - visible: The part of the screen it can be in
+    nonisolated static func resized(
+        _ frame: NSRect, to size: NSSize, on edge: NSRectEdge, keepsBottomEdge: Bool, in visible: NSRect
+    ) -> (frame: NSRect, keepsBottomEdge: Bool) {
+        let growth = size.height - frame.height
+        let isUpward = switch edge {
+        case .minY: true
+        case .maxY: false
+        default: growth > 0 ? frame.minY - growth < visible.minY : keepsBottomEdge
+        }
+        let new = moved(
+            NSRect(x: frame.minX, y: isUpward ? frame.minY : frame.maxY - size.height, width: size.width, height: size.height),
+            onto: visible
+        )
+        // Not always the edge it grew from: there may be no room left above either
+        return (new, abs(new.minY - frame.minY) < abs(new.maxY - frame.maxY))
     }
 
     /// Put the open note beside what it's about again, now that it's somewhere else
@@ -1170,9 +1262,12 @@ final class AnnotationPopoverController {
         guard let panel else { return }
         stopWiggling()
         edge = preferredEdge
-        panel.setFrameOrigin(calculatePanelOrigin(
-            elementFrame: elementFrame, contentSize: panel.frame.size, preferredEdge: preferredEdge
-        ))
+        hold(toBottomEdge: edge == .minY)
+        // The window isn't the note's size while that's changing, so go by the size it will be
+        let size = lastContentSize.map { NSSize(width: ceil($0.width), height: ceil($0.height)) } ?? panel.frame.size
+        var origin = calculatePanelOrigin(elementFrame: elementFrame, contentSize: size, preferredEdge: preferredEdge)
+        if edge != .minY { origin.y += size.height - panel.frame.height }
+        panel.setFrameOrigin(origin)
     }
 
     /// Move a window just far enough that all of it shows. The top left wins if it doesn't fit.

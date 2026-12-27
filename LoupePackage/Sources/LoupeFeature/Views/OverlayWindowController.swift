@@ -216,7 +216,7 @@ public final class OverlayWindowController: NSWindowController {
     /// Called when the person is done with the open note: it was added, cancelled or closed
     var onNoteClosed: (() -> Void)?
     /// The inspected app has quit, and the half-written note is waiting for it to come back
-    private var isAppGone = false
+    private(set) var isAppGone = false
     /// The app that came to the front last, by its process ID
     private var frontApp = NSWorkspace.shared.frontmostApplication?.processIdentifier
     /// Looking for what a reopened note is about, before showing it
@@ -553,7 +553,7 @@ public final class OverlayWindowController: NSWindowController {
             let pid = app.processIdentifier
             // An app that has quit can come to the front for a moment too
             guard pid > 0 else { return }
-            let notesKey = AnnotationStore.appKey(bundleIdentifier: app.bundleIdentifier, appName: app.localizedName ?? "Unknown")
+            let notesKey = app.notesKey
             MainActor.assumeIsolated { self?.keepKeyboard(from: pid, notesKey: notesKey) }
             Task { @MainActor in self?.appDidActivate(pid, notesKey: notesKey) }
         }
@@ -1672,8 +1672,7 @@ public final class OverlayWindowController: NSWindowController {
         var selected: [(id: UUID, frame: CGRect, isStacked: Bool)] = []
         let picked = box == nil ? selection.elements : boxed
         if !picked.isEmpty {
-            // A menu closes when its note opens, so there's nothing left there to outline
-            if !isPopoverActive || popoverController.canPickMore {
+            if Self.outlinesPicked(isMenuOpen: menuSurface != nil, isNoteOpen: isPopoverActive, canPickMore: popoverController.canPickMore) {
                 selected = picked.filter { !lostElementIDs.contains($0.id) }.map { ($0.id, $0.visibleFrame, $0.details.isStacked) }
             }
         } else if let noteID = popoverController.openNoteID ?? overlayState.hoveredBadgeID,
@@ -1698,6 +1697,13 @@ public final class OverlayWindowController: NSWindowController {
         // One element needs no outline of its own, since the box is around it
         let litElements = elements.count > 1 || box != nil ? elements : []
         if litElements != overlayState.litElements { overlayState.litElements = litElements }
+    }
+
+    /// Whether what's picked shows. Not while the app has a menu open: what's picked is behind it,
+    /// and the overlay covers just the menu then, so it would show a cut-off piece of the outline on
+    /// top. Nor once a note about something in a menu is open, since that closes the menu.
+    nonisolated static func outlinesPicked(isMenuOpen: Bool, isNoteOpen: Bool, canPickMore: Bool) -> Bool {
+        !isMenuOpen && (!isNoteOpen || canPickMore)
     }
 
     /// Say what's picked, or which element a click would take off
