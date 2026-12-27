@@ -216,7 +216,7 @@ public final class OverlayWindowController: NSWindowController {
     /// Called when the person is done with the open note: it was added, cancelled or closed
     var onNoteClosed: (() -> Void)?
     /// The inspected app has quit, and the half-written note is waiting for it to come back
-    private var isAppGone = false
+    private(set) var isAppGone = false
     /// The app that came to the front last, by its process ID
     private var frontApp = NSWorkspace.shared.frontmostApplication?.processIdentifier
     /// Looking for what a reopened note is about, before showing it
@@ -553,7 +553,7 @@ public final class OverlayWindowController: NSWindowController {
             let pid = app.processIdentifier
             // An app that has quit can come to the front for a moment too
             guard pid > 0 else { return }
-            let notesKey = AnnotationStore.appKey(bundleIdentifier: app.bundleIdentifier, appName: app.localizedName ?? "Unknown")
+            let notesKey = app.notesKey
             MainActor.assumeIsolated { self?.keepKeyboard(from: pid, notesKey: notesKey) }
             Task { @MainActor in self?.appDidActivate(pid, notesKey: notesKey) }
         }
