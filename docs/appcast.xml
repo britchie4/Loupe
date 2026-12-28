@@ -6,6 +6,27 @@
         <description>Updates for Loupe</description>
         <language>en</language>
         <item>
+            <title>Loupe 2.4.2</title>
+            <pubDate>Mon, 28 Dec 2026 00:01:55 +0000</pubDate>
+            <sparkle:version>15</sparkle:version>
+            <sparkle:shortVersionString>2.4.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[
+                <p>Loupe 2.4.2 is a small update with four fixes, including one for a crash.</p>
+                <h3>Fixed</h3>
+                <ul>
+                    <li><b>A note no longer jumps when its size changes.</b> Before, opening the details, adding something to the note or getting a reply could make it jump, or cut it off for a moment.</li>
+                    <li><b>Loupe finds a menu bar app again after that app restarts.</b> Before, Loupe could lose track of the app, for example when your agent rebuilt it. Now Loupe finds it about a second after the app opens.</li>
+                    <li><b>The box around what your note is about no longer covers menus.</b> Before, if you opened a menu in the app you're inspecting, part of the box could end up on top of it. The box now hides until the menu closes.</li>
+                    <li><b>Loupe no longer crashes when it reopens a half-written note while your Mac is locked.</b> The crash was new in 2.4.1.</li>
+                </ul>
+            ]]></description>
+            <enclosure url="https://github.com/britchie4/Loupe/releases/download/v2.4.2/Loupe-v2.4.2.dmg"
+                       type="application/octet-stream"
+                       sparkle:edSignature="y5Uc6ljbF5dr3ceiFW84LbSB79VdiTJWrsDaWrzDMJGBhHnxclYMr3aMpZ49wM4jBUQPptHZ11sl+5HGuil/Cg=="
+                       length="5071266" />
+        </item>
+        <item>
             <title>Loupe 2.4.1</title>
             <pubDate>Sun, 27 Dec 2026 02:42:04 +0000</pubDate>
             <sparkle:version>14</sparkle:version>
